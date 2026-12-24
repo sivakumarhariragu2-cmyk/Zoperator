@@ -1,0 +1,84 @@
+from functools import lru_cache
+from pathlib import Path
+from typing import List
+
+from pydantic import field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+class Settings(BaseSettings):
+    """Application configuration loaded from environment variables and .env."""
+
+    model_config = SettingsConfigDict(
+        env_file=str(BACKEND_DIR / ".env"),
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    app_name: str = "Z-Operator API"
+    app_version: str = "0.1.0"
+    environment: str = "development"
+    debug: bool = False
+    log_level: str = "INFO"
+
+    host: str = "0.0.0.0"
+    port: int = 8000
+
+    database_url: str = "sqlite:///./zoperator.db"
+    db_echo: bool = False
+
+    cors_origins: List[str] = [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+    ]
+
+    # AI Provider Configuration (loaded from environment/.env; no hardcoded secrets)
+    ai_provider: str = "gemini"
+    ai_fallback_providers: List[str] = ["groq", "openrouter", "cohere"]
+    ai_timeout_seconds: float = 30.0
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-3.5-flash-lite"
+    groq_api_key: str = ""
+    groq_model: str = "openai/gpt-oss-20b"
+    openrouter_api_key: str = ""
+    cohere_api_key: str = ""
+
+    playwright_headless: bool = True
+    browser_navigation_timeout_ms: int = 15000
+    browser_action_timeout_ms: int = 5000
+    browser_viewport_width: int = 1440
+    browser_viewport_height: int = 900
+
+    # Windows Desktop Excel COM Automation
+    excel_allowed_roots: List[str] = [str(BACKEND_DIR / "workspace_excel")]
+    excel_visible: bool = False
+    excel_step_timeout_seconds: float = 20.0
+
+    # Google OAuth 2.0 & Gmail API Integration (secrets via .env only)
+    google_oauth_client_id: str = ""
+    google_oauth_client_secret: str = ""
+    google_oauth_redirect_uri: str = "http://127.0.0.1:8000/api/integrations/gmail/callback"
+    gmail_token_store_path: str = str(BACKEND_DIR / ".gmail_tokens.json")
+    gmail_frontend_redirect_url: str = "http://127.0.0.1:5173"
+
+    @field_validator("cors_origins", "ai_fallback_providers", "excel_allowed_roots", mode="before")
+    @classmethod
+    def parse_cors_origins(cls, value: object) -> List[str]:
+        if isinstance(value, str):
+            stripped = value.strip()
+            if stripped.startswith("["):
+                import json
+
+                return [str(item) for item in json.loads(stripped)]
+            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
+        if isinstance(value, list):
+            return [str(item) for item in value]
+        return ["http://localhost:5173"]
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

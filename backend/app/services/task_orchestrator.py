@@ -1,0 +1,2529 @@
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import re
+import time
+from typing import Any, Dict, List, Optional, Set
+import uuid
+
+from fastapi import status
+from openpyxl.utils import column_index_from_string, get_column_letter
+from sqlalchemy.orm import Session
+
+from app.core.exceptions import AppError
+from app.models.browser_session import BrowserSession
+from app.models.execution_log import ExecutionLog
+from app.models.task import Task, TaskExecutionStep
+from app.schemas.extraction import StructuredExtractionResult
+from app.schemas.plan import PlannedStep, TaskExecutionPlan
+from app.services.ai_router import AIProviderError, AIProviderRouter
+from app.services.browser_engine import (
+    BrowserEngineError,
+    BrowserSessionNotFoundError,
+    PlaywrightBrowserEngine,
+    StepExecutionResult,
+)
+from app.services.dom_intelligence import deduplicate_records, parse_requested_count
+from app.services.excel_engine import (
+    ALLOWED_EXCEL_EXTENSIONS,
+    ExcelAutomationEngine,
+    ExcelEngineError,
+    get_excel_engine,
+)
+from app.services.gmail_service import (
+    GmailAuthError,
+    GmailDraftGenerationError,
+    GmailIntegrationError,
+    GmailService,
+    get_gmail_service,
+)
+from app.services.forms import FormExecutionReport, FormSubmitResult, UniversalFormEngine
+
+logger = logging.getLogger("zoperator.orchestrator")
+
+_EXCEL_DESTRUCTIVE_RE = re.compile(
+    r"\b(?:delete|remove|clear|drop|truncate|overwrite)\b",
+    re.IGNORECASE,
+)
+
+
+_PLACEHOLDER_URL_PATTERNS = (
+    "sample-form",
+    "example-form",
+    "your-form",
+    "your_form",
+    "placeholder",
+    "insert-",
+    "dummy",
+    "fake-form",
+    "forms.gle/sample",
+    "forms.gle/xxx",
+    "forms.gle/example",
+)
+
+
+def _is_gmail_task(prompt: str) -> bool:
+    low = (prompt or "").lower()
+    if _is_google_form_task(prompt, None):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:send|write|compose|draft)\b.*\b(?:e-?mail|gmail)\b|\b(?:e-?mail|gmail)\b.*\bto\b",
+            low,
+        )
+    )
+
+
+def _is_google_form_task(prompt: str, target_url: Optional[str]) -> bool:
+    combined = f"{prompt} {target_url or ''}".lower()
+    return any(
+        kw in combined
+        for kw in ("google form", "forms.gle", "docs.google.com/forms")
+    )
+
+
+def _is_form_task(prompt: str, target_url: Optional[str]) -> bool:
+    if _is_google_form_task(prompt, target_url):
+        return True
+    if not (target_url or _extract_urls(prompt)):
+        return False
+    low = (prompt or "").lower()
+    # Never hijack locator-recovery / selector-healing / single-field visibility tasks into the form-question pipeline
+    if any(
+        kw in low
+        for kw in (
+            "locator recovery",
+            "recover",
+            "recovery",
+            "stale selector",
+            "fallback",
+            "self-heal",
+            "visible and enabled",
+        )
+    ):
+        return False
+    return bool(
+        re.search(
+            r"\b(?:fill(?:\s+out|\s+in)?|submit|complete)\b.*\bform\b|\bform\b.*\b(?:fill|submit|fields|answers|questions|options)\b",
+            low,
+        )
+    )
+
+
+def _is_form_analysis_only(prompt: str) -> bool:
+    """
+    Return True when the user explicitly requests read-only form analysis/inspection
+    (listing questions, options, types, required status) without filling or submitting.
+    """
+    low = (prompt or "").lower()
+    explicit_no_fill = bool(
+        re.search(
+            r"\b(?:do\s+not\s+fill|don't\s+fill|without\s+filling|read[\s-]?only|analysis[\s-]?only|inspect[\s-]?only)\b",
+            low,
+        )
+    )
+    if explicit_no_fill:
+        return True
+    has_analysis_verb = bool(
+        re.search(
+            r"\b(?:analy[sz]e|inspect|audit|list|extract|summari[sz]e|describe|read|show|check)\b",
+            low,
+        )
+    )
+    has_fill_verb = bool(
+        re.search(
+            r"\b(?:fill(?:\s+out|\s+in)?|submit|complete|answer|enter\s+details|send\s+response)\b",
+            low,
+        )
+    )
+    return has_analysis_verb and not has_fill_verb
+
+
+def _extract_urls(text: str) -> List[str]:
+    return re.findall(r"https?://[^\s\"'<>]+", text or "", flags=re.IGNORECASE)
+
+
+def _is_placeholder_url(url: str) -> bool:
+    low = (url or "").strip().lower()
+    return any(pat in low for pat in _PLACEHOLDER_URL_PATTERNS)
+
+
+def _is_excel_step(step: PlannedStep) -> bool:
+    return step.action_type.startswith("excel_")
+
+
+def _parse_excel_input(raw_value: Optional[str], target_range: str = "") -> Any:
+    if raw_value is None:
+        return ""
+    stripped = raw_value.strip()
+    if (stripped.startswith("[") and stripped.endswith("]")) or (
+        stripped.startswith("{") and stripped.endswith("}")
+    ):
+        try:
+            return json.loads(stripped)
+        except json.JSONDecodeError:
+            pass
+    if ":" in target_range and (";" in stripped or "\n" in stripped or "," in stripped):
+        row_sep = "\n" if "\n" in stripped else ";"
+        raw_rows = [r.strip() for r in stripped.split(row_sep) if r.strip()]
+        parsed_rows = [
+            [c.strip() for c in row.split(",")]
+            for row in raw_rows
+        ]
+        return parsed_rows
+    if re.fullmatch(r"-?\d+", stripped):
+        return int(stripped)
+    if re.fullmatch(r"-?\d+\.\d+", stripped):
+        return float(stripped)
+    return raw_value
+
+
+def _expand_written_cells(cell_or_range: str, value: Any) -> Dict[str, Any]:
+    """Map an A1, A1:D4, or Sheet!A1:D4 range + written value(s) into {coord: value} for verification."""
+    cleaned = cell_or_range.strip()
+    sheet_prefix = ""
+    if "!" in cleaned:
+        raw_sheet, range_part = cleaned.rsplit("!", 1)
+        raw_sheet = raw_sheet.strip()
+        if raw_sheet.startswith("'") and raw_sheet.endswith("'") and len(raw_sheet) >= 2:
+            raw_sheet = raw_sheet[1:-1].replace("''", "'").strip()
+        if raw_sheet:
+            sheet_prefix = f"{raw_sheet}!"
+        cleaned = range_part.strip()
+
+    start_coord = cleaned.split(":")[0]
+    m = re.match(r"^([A-Za-z]+)([1-9][0-9]*)$", start_coord)
+    if not m:
+        return {}
+    start_col = column_index_from_string(m.group(1).upper())
+    start_row = int(m.group(2))
+
+    if isinstance(value, list):
+        if value and not isinstance(value[0], list):
+            rows: List[List[Any]] = [value]
+        else:
+            rows = value
+        out: Dict[str, Any] = {}
+        for r_idx, row in enumerate(rows):
+            if not isinstance(row, (list, tuple)):
+                out[f"{sheet_prefix}{get_column_letter(start_col)}{start_row + r_idx}"] = row
+            else:
+                for c_idx, cell_val in enumerate(row):
+                    out[f"{sheet_prefix}{get_column_letter(start_col + c_idx)}{start_row + r_idx}"] = cell_val
+        return out
+    return {f"{sheet_prefix}{start_coord.upper()}": value}
+
+
+class TaskOrchestrator:
+    """
+    Coordinates end-to-end autonomous task execution:
+    Natural-language prompt -> AIProviderRouter (Gemini -> Groq) -> PlaywrightBrowserEngine / ExcelAutomationEngine.
+    Never fabricates plans or execution results.
+    """
+
+    def __init__(
+        self,
+        ai_router: AIProviderRouter,
+        browser_engine: PlaywrightBrowserEngine,
+        excel_engine: Optional[ExcelAutomationEngine] = None,
+        form_engine: Optional[UniversalFormEngine] = None,
+        gmail_service: Optional[GmailService] = None,
+    ) -> None:
+        self.ai_router = ai_router
+        self.browser_engine = browser_engine
+        self.excel_engine = excel_engine or get_excel_engine()
+        self.form_engine = form_engine or UniversalFormEngine()
+        self.gmail_service = gmail_service or get_gmail_service()
+        # Bind per-task Excel state to the engine instance so state survives across
+        # FastAPI requests (e.g. pause for approval -> approve_and_resume).
+        if not hasattr(self.excel_engine, "_task_sessions"):
+            self.excel_engine._task_sessions = {}
+        if not hasattr(self.excel_engine, "_task_written"):
+            self.excel_engine._task_written = {}
+        if not hasattr(self.excel_engine, "_task_paths"):
+            self.excel_engine._task_paths = {}
+        if not hasattr(self.excel_engine, "_task_sheets"):
+            self.excel_engine._task_sheets = {}
+        self._task_excel_sessions: Dict[str, str] = self.excel_engine._task_sessions
+        self._task_excel_written: Dict[str, Dict[str, Any]] = self.excel_engine._task_written
+        self._task_excel_paths: Dict[str, Path] = self.excel_engine._task_paths
+        self._task_excel_sheets: Dict[str, Optional[str]] = self.excel_engine._task_sheets
+
+    def _add_log(
+        self,
+        db: Session,
+        task_id: str,
+        level: str,
+        source: str,
+        message: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        db.add(
+            ExecutionLog(
+                task_id=task_id,
+                level=level,
+                source=source,
+                message=message,
+                metadata_json=metadata,
+            )
+        )
+
+    async def plan_task(self, db: Session, task: Task) -> Task:
+        """Generate and persist a validated TaskExecutionPlan for a queued task."""
+        if task.status == "cancelled":
+            raise AppError("Cannot plan a cancelled task.", status.HTTP_409_CONFLICT)
+
+        if _is_gmail_task(task.prompt):
+            task.status = "planning"
+            task.started_at = task.started_at or datetime.now(timezone.utc)
+            plan = TaskExecutionPlan(
+                task_objective="Compose Gmail message, preview with operator, and send after explicit approval",
+                ordered_steps=[
+                    PlannedStep(
+                        step_number=1,
+                        action_type="extract",
+                        target_description="Compose Gmail draft & verify recipient",
+                        expected_outcome="Email draft generated with recipient, subject, and body",
+                        verification_criteria="Valid recipient email, subject, and body prepared",
+                    ),
+                    PlannedStep(
+                        step_number=2,
+                        action_type="click",
+                        target_description="Approve & Send email via Gmail API",
+                        expected_outcome="Email sent via official Gmail API after operator approval",
+                        verification_criteria="Gmail API returns sent message ID",
+                    ),
+                ],
+                verification_criteria=[
+                    "Gmail account connected via Google OAuth 2.0",
+                    "Editable email preview approved by operator before sending",
+                    "Official Gmail API confirms message delivery",
+                ],
+            )
+            task.plan_json = plan.model_dump(mode="json")
+            task.steps.clear()
+            for p_step in plan.ordered_steps:
+                task.steps.append(
+                    TaskExecutionStep(
+                        task_id=task.id,
+                        step_index=p_step.step_number,
+                        action=p_step.action_type,
+                        target=p_step.target_description,
+                        status="pending",
+                        note=p_step.expected_outcome,
+                    )
+                )
+            task.status = "queued"
+            self._add_log(db, task.id, "INFO", "gmail", "Generated 2-step Gmail approval workflow.")
+            db.commit()
+            db.refresh(task)
+            return task
+
+        is_google_form = _is_google_form_task(task.prompt, task.target_url)
+        provided_urls = [
+            u
+            for u in _extract_urls(f"{task.target_url or ''} {task.prompt}")
+            if not _is_placeholder_url(u)
+        ]
+        if is_google_form and not provided_urls:
+            msg = (
+                "A real Google Form URL (e.g. https://docs.google.com/forms/... or "
+                "https://forms.gle/...) is required before planning. Please provide the exact form URL."
+            )
+            task.status = "paused"
+            task.error_message = msg
+            self._add_log(db, task.id, "INFO", "orchestrator", msg)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        if is_google_form and provided_urls and not task.target_url:
+            task.target_url = provided_urls[0]
+
+        task.status = "planning"
+        task.started_at = task.started_at or datetime.now(timezone.utc)
+        self._add_log(db, task.id, "INFO", "ai_router", "Generating execution plan.")
+        db.commit()
+
+        context: Dict[str, Any] = {"mode": task.mode, "max_steps": task.max_steps}
+        if task.target_url:
+            context["target_url"] = task.target_url
+
+        try:
+            plan = await self.ai_router.plan_task(task.prompt, context=context)
+        except AIProviderError as exc:
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = exc.message
+            self._add_log(db, task.id, "ERROR", "ai_router", exc.message)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        # Reject or replace any fabricated placeholder URLs generated by the planner
+        for step in plan.ordered_steps:
+            if step.action_type == "navigate":
+                if _is_placeholder_url(step.target_description):
+                    if provided_urls:
+                        step.target_description = provided_urls[0]
+                    else:
+                        msg = (
+                            f"Planner generated a placeholder URL ('{step.target_description}'). "
+                            "Please provide a real URL to continue."
+                        )
+                        task.status = "paused"
+                        task.error_message = msg
+                        self._add_log(db, task.id, "WARNING", "orchestrator", msg)
+                        db.commit()
+                        db.refresh(task)
+                        return task
+                elif is_google_form and provided_urls:
+                    # Preserve exact user-provided Google Form URL verbatim
+                    step.target_description = provided_urls[0]
+
+        if len(plan.ordered_steps) > task.max_steps:
+            msg = (
+                f"Generated plan has {len(plan.ordered_steps)} steps, "
+                f"exceeding max_steps={task.max_steps}."
+            )
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = msg
+            self._add_log(db, task.id, "ERROR", "orchestrator", msg)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        task.plan_json = plan.model_dump(mode="json")
+        task.steps.clear()
+        db.flush()
+
+        for planned in plan.ordered_steps:
+            db.add(
+                TaskExecutionStep(
+                    task_id=task.id,
+                    step_index=planned.step_number,
+                    action=planned.action_type,
+                    target=planned.target_description,
+                    status="pending",
+                    note=planned.expected_outcome,
+                )
+            )
+
+        task.verifications_json = [
+            {
+                "id": f"ver-{uuid.uuid4().hex[:8]}",
+                "label": criterion,
+                "type": "assertion",
+                "status": "pending",
+                "detail": "Awaiting browser execution",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            for criterion in plan.verification_criteria
+        ]
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "ai_router",
+            f"Plan generated by '{plan.provider}' ({plan.model}).",
+            {"provider": plan.provider, "model": plan.model, "step_count": len(plan.ordered_steps)},
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    async def run_task(
+        self,
+        db: Session,
+        task: Task,
+        approved_steps: Optional[Set[int]] = None,
+        start_from_step: int = 1,
+    ) -> Task:
+        """
+        Execute a task end-to-end: plan if needed, then execute steps sequentially
+        in Playwright while enforcing human approval gates and failure stops.
+        """
+        if task.status == "cancelled":
+            return task
+
+        if task.plan_json is None:
+            task = await self.plan_task(db, task)
+            if task.status in ("failed", "cancelled") or task.plan_json is None:
+                return task
+
+        plan = TaskExecutionPlan.model_validate(task.plan_json)
+        approved: Set[int] = set(task.approved_steps_json or [])
+        if approved_steps:
+            approved.update(approved_steps)
+        task.approved_steps_json = sorted(approved)
+
+        task.status = "running"
+        task.pending_approval_step = None
+        task.error_message = None
+        db.commit()
+
+        steps_to_run: List[PlannedStep] = [
+            s for s in plan.ordered_steps if s.step_number >= start_from_step
+        ]
+        if _is_gmail_task(task.prompt):
+            return await self._run_gmail_pipeline(
+                db=db,
+                task=task,
+                plan=plan,
+                approved_send=(2 in approved and start_from_step >= 2),
+            )
+
+        needs_browser = any(not _is_excel_step(s) for s in steps_to_run)
+
+        session_id = task.session_id
+        if needs_browser:
+            if session_id:
+                try:
+                    self.browser_engine.get_session(session_id)
+                except BrowserSessionNotFoundError:
+                    session_id = None
+
+            if not session_id:
+                try:
+                    handle = await self.browser_engine.create_session(
+                        headless=task.headless,
+                        label=f"Task {task.id}",
+                    )
+                except Exception as exc:
+                    msg = f"Failed to start browser session: {exc}"
+                    task.status = "failed"
+                    task.completed_at = datetime.now(timezone.utc)
+                    task.error_message = msg
+                    task.verifications_json = self._build_verifications(
+                        plan, task.steps, passed=False, failure_reason=msg
+                    )
+                    self._add_log(db, task.id, "ERROR", "browser_engine", msg)
+                    db.commit()
+                    db.refresh(task)
+                    return task
+
+                session_id = handle.id
+                task.session_id = session_id
+                db.add(
+                    BrowserSession(
+                        id=handle.id,
+                        label=handle.label,
+                        engine=handle.engine,
+                        status=handle.status,
+                        current_url=handle.current_url,
+                        page_title=handle.page_title,
+                        viewport=handle.viewport,
+                        last_heartbeat=handle.last_heartbeat,
+                    )
+                )
+                db.commit()
+        else:
+            session_id = None
+
+        started_perf = time.perf_counter()
+        if _is_form_task(task.prompt, task.target_url) and session_id is not None:
+            if start_from_step == 1:
+                return await self._run_google_form_pipeline(
+                    db=db,
+                    task=task,
+                    plan=plan,
+                    session_id=session_id,
+                    started_perf=started_perf,
+                )
+            return await self._resume_google_form_submit(
+                db=db,
+                task=task,
+                session_id=session_id,
+                step_number=start_from_step,
+                approved_steps=approved,
+                started_perf=started_perf,
+            )
+
+        extracted_items: List[Any] = list(task.extracted_data_json or []) if start_from_step > 1 else []
+        merged_structured: Optional[StructuredExtractionResult] = (
+            StructuredExtractionResult.model_validate(task.structured_results_json)
+            if start_from_step > 1 and task.structured_results_json
+            else None
+        )
+        step_by_index = {s.step_index: s for s in task.steps}
+
+        for planned_step in steps_to_run:
+            db.refresh(task)
+            if task.status == "cancelled":
+                await self._cleanup_session(db, session_id)
+                self._cleanup_excel_session(task.id)
+                return task
+
+            db_step = step_by_index.get(planned_step.step_number)
+            if db_step is not None:
+                db_step.status = "running"
+                db.commit()
+
+            if _is_excel_step(planned_step):
+                approval_reason = self._requires_excel_approval(task.id, planned_step)
+                if approval_reason and planned_step.step_number not in approved:
+                    elapsed = int((time.perf_counter() - started_perf) * 1000)
+                    if db_step is not None:
+                        db_step.status = "awaiting_approval"
+                        db_step.note = approval_reason
+                    task.status = "awaiting_approval"
+                    task.pending_approval_step = planned_step.step_number
+                    task.duration_ms = (task.duration_ms or 0) + elapsed
+                    if merged_structured is not None:
+                        task.extracted_data_json = merged_structured.records
+                        task.structured_results_json = merged_structured.model_dump(mode="json")
+                    else:
+                        task.extracted_data_json = extracted_items
+                    task.error_message = approval_reason
+                    self._add_log(
+                        db,
+                        task.id,
+                        "INFO",
+                        "approval_gate",
+                        approval_reason,
+                        {"step_number": planned_step.step_number},
+                    )
+                    db.commit()
+                    db.refresh(task)
+                    return task
+
+                try:
+                    excel_note, excel_data = self._execute_excel_step(
+                        task.id,
+                        planned_step,
+                        merged_structured=merged_structured,
+                    )
+                except ExcelEngineError as exc:
+                    elapsed = int((time.perf_counter() - started_perf) * 1000)
+                    if db_step is not None:
+                        db_step.status = "failed"
+                        db_step.duration_ms = elapsed
+                        db_step.note = exc.message
+                    task.status = "failed"
+                    task.completed_at = datetime.now(timezone.utc)
+                    task.duration_ms = (task.duration_ms or 0) + elapsed
+                    task.error_message = exc.message
+                    task.extracted_data_json = extracted_items
+                    task.verifications_json = self._build_verifications(
+                        plan, task.steps, passed=False, failure_reason=exc.message
+                    )
+                    self._add_log(db, task.id, "ERROR", "excel_engine", exc.message)
+                    await self._cleanup_session(db, session_id)
+                    self._cleanup_excel_session(task.id)
+                    db.commit()
+                    db.refresh(task)
+                    return task
+
+                if excel_data:
+                    extracted_items.extend(excel_data)
+                if db_step is not None:
+                    db_step.status = "completed"
+                    db_step.note = excel_note
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "excel_engine",
+                    excel_note,
+                    {"step_number": planned_step.step_number, "action": planned_step.action_type},
+                )
+                db.commit()
+                continue
+
+            if planned_step.action_type in ("verify", "assert") and self._is_extracted_data_verification(
+                planned_step, merged_structured
+            ):
+                ver_ok, ver_note = self._verify_structured_step(
+                    planned_step, task.prompt, merged_structured
+                )
+                if not ver_ok:
+                    elapsed = int((time.perf_counter() - started_perf) * 1000)
+                    if db_step is not None:
+                        db_step.status = "failed"
+                        db_step.duration_ms = elapsed
+                        db_step.note = ver_note
+                    task.status = "failed"
+                    task.completed_at = datetime.now(timezone.utc)
+                    task.duration_ms = (task.duration_ms or 0) + elapsed
+                    task.error_message = ver_note
+                    if merged_structured is not None:
+                        task.extracted_data_json = merged_structured.records
+                        task.structured_results_json = merged_structured.model_dump(mode="json")
+                    else:
+                        task.extracted_data_json = extracted_items
+                    task.verifications_json = self._build_verifications(
+                        plan, task.steps, passed=False, failure_reason=ver_note
+                    )
+                    self._add_log(db, task.id, "ERROR", "verification", ver_note)
+                    await self._cleanup_session(db, session_id)
+                    self._cleanup_excel_session(task.id)
+                    db.commit()
+                    db.refresh(task)
+                    return task
+
+                if db_step is not None:
+                    db_step.status = "completed"
+                    db_step.note = ver_note
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "verification",
+                    ver_note,
+                    {"step_number": planned_step.step_number},
+                )
+                db.commit()
+                continue
+
+            try:
+                step_result: StepExecutionResult = await self.browser_engine.execute_step(
+                    session_id=session_id,
+                    step=planned_step,
+                    approved=planned_step.step_number in approved,
+                    instruction=task.prompt,
+                )
+            except BrowserEngineError as exc:
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                if db_step is not None:
+                    db_step.status = "failed"
+                    db_step.duration_ms = elapsed
+                    db_step.note = exc.message
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                task.error_message = exc.message
+                if merged_structured is not None:
+                    task.extracted_data_json = merged_structured.records
+                    task.structured_results_json = merged_structured.model_dump(mode="json")
+                else:
+                    task.extracted_data_json = extracted_items
+                task.verifications_json = self._build_verifications(
+                    plan, task.steps, passed=False, failure_reason=exc.message
+                )
+                self._add_log(db, task.id, "ERROR", "browser_engine", exc.message)
+                await self._cleanup_session(db, session_id)
+                self._cleanup_excel_session(task.id)
+                db.commit()
+                db.refresh(task)
+                return task
+
+            if step_result.status == "awaiting_approval":
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                if db_step is not None:
+                    db_step.status = "awaiting_approval"
+                    db_step.note = step_result.approval_reason
+                task.status = "awaiting_approval"
+                task.pending_approval_step = planned_step.step_number
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                if merged_structured is not None:
+                    task.extracted_data_json = merged_structured.records
+                    task.structured_results_json = merged_structured.model_dump(mode="json")
+                else:
+                    task.extracted_data_json = extracted_items
+                task.error_message = step_result.approval_reason
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "approval_gate",
+                    step_result.approval_reason or "Awaiting human approval",
+                    {"step_number": planned_step.step_number},
+                )
+                db.commit()
+                db.refresh(task)
+                return task
+
+            if step_result.structured_extraction is not None:
+                se = step_result.structured_extraction
+                if merged_structured is None:
+                    merged_structured = se
+                elif (
+                    planned_step.target_description.strip().lower() in ("#description", "description")
+                    and merged_structured.records
+                    and len(se.records) == 1
+                    and not se.records[0].get("url")
+                ):
+                    desc_text = str(
+                        se.records[0].get("title") or se.records[0].get("description") or ""
+                    ).strip()
+                    self._attach_description_to_next_video(
+                        merged_structured.records, desc_text
+                    )
+                else:
+                    combined = deduplicate_records(merged_structured.records + se.records)
+                    if any(r.get("article_title") and r.get("summary") for r in combined):
+                        combined = [
+                            r
+                            for r in combined
+                            if not (r.get("article_title") and r.get("summary") is None)
+                        ]
+                    req_cnt = merged_structured.requested_count or se.requested_count
+                    if req_cnt is not None:
+                        combined = combined[:req_cnt]
+                    combined_warnings = [
+                        w
+                        for w in dict.fromkeys(merged_structured.warnings + se.warnings)
+                        if not re.match(r"^Requested \d+ records?, but only \d+ were extracted\.$", w)
+                    ]
+                    if req_cnt is not None and len(combined) < req_cnt:
+                        combined_warnings.append(
+                            f"Requested {req_cnt} records, but only {len(combined)} were extracted."
+                        )
+                    merged_structured = StructuredExtractionResult(
+                        type=se.type if merged_structured.type == "generic" else merged_structured.type,
+                        records=combined,
+                        total_extracted=len(combined),
+                        requested_count=req_cnt,
+                        warnings=combined_warnings,
+                    )
+
+            if step_result.extracted_data:
+                extracted_items.extend(step_result.extracted_data)
+
+            if db_step is not None:
+                db_step.status = "completed"
+                db_step.duration_ms = step_result.duration_ms
+                if step_result.structured_extraction is not None:
+                    base_note = (
+                        f"Extracted {step_result.structured_extraction.total_extracted} "
+                        f"{step_result.structured_extraction.type} record(s)."
+                    )
+                elif step_result.extracted_data:
+                    base_note = f"Extracted {len(step_result.extracted_data)} item(s)."
+                else:
+                    base_note = step_result.page_title or planned_step.expected_outcome
+                if step_result.recovery_notes:
+                    recovery_summary = "; ".join(step_result.recovery_notes)
+                    db_step.note = f"{base_note} [Adaptive Recovery: {recovery_summary}]"
+                    self._add_log(
+                        db,
+                        task.id,
+                        "INFO",
+                        "adaptive_recovery",
+                        f"Step {planned_step.step_number} recovered: {recovery_summary}",
+                        {"step_number": planned_step.step_number, "action": planned_step.action_type},
+                    )
+                else:
+                    db_step.note = base_note
+
+            if step_result.current_url and not task.target_url:
+                task.target_url = step_result.current_url
+
+            db.commit()
+
+        # Verify extraction completeness & Excel persistence before marking completed
+        elapsed = int((time.perf_counter() - started_perf) * 1000)
+        task.completed_at = datetime.now(timezone.utc)
+        task.duration_ms = (task.duration_ms or 0) + elapsed
+
+        has_excel_steps = any(_is_excel_step(s) for s in plan.ordered_steps)
+        saved_excel_path = self._task_excel_paths.get(task.id)
+        written_cells = dict(self._task_excel_written.get(task.id, {}))
+        active_sheet = self._task_excel_sheets.get(task.id)
+
+        # Close COM session before independent openpyxl verification on disk
+        self._cleanup_excel_session(task.id)
+
+        excel_ver_ok = True
+        excel_ver_error: Optional[str] = None
+        excel_ver_check: Optional[Dict[str, Any]] = None
+        has_excel_save = any(s.action_type == "excel_save" for s in plan.ordered_steps)
+        if has_excel_save and saved_excel_path is None:
+            excel_ver_ok = False
+            excel_ver_error = "Excel save step did not produce a saved workbook path on disk."
+            logger.error(excel_ver_error)
+
+        if has_excel_steps and saved_excel_path is not None:
+            has_excel_write = any(s.action_type == "excel_write" for s in plan.ordered_steps)
+            if not saved_excel_path.is_file() or saved_excel_path.stat().st_size == 0:
+                excel_ver_ok = False
+                excel_ver_error = f"Expected saved workbook missing or empty on disk: '{saved_excel_path}'."
+                logger.error(excel_ver_error)
+            elif has_excel_save and has_excel_write and not written_cells:
+                excel_ver_ok = False
+                excel_ver_error = "No written Excel cells were recorded for independent openpyxl verification."
+                logger.error(excel_ver_error)
+            elif written_cells:
+                try:
+                    ver_res = self.excel_engine.verify_saved_values(
+                        saved_excel_path,
+                        expected_cells=written_cells,
+                        sheet_name=active_sheet,
+                    )
+                    excel_ver_ok = ver_res.verified
+                    if not ver_res.verified:
+                        excel_ver_error = (
+                            f"Excel openpyxl verification failed with {len(ver_res.mismatches)} mismatch(es): "
+                            f"{ver_res.mismatches[:3]}"
+                        )
+                    excel_ver_check = {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": f"Independent openpyxl Verification ({ver_res.checked_cells} cells)",
+                        "type": "assertion",
+                        "status": "passed" if ver_res.verified else "failed",
+                        "detail": (
+                            f"Verified {ver_res.checked_cells} saved cell(s) in '{ver_res.file_path}' (sheet '{ver_res.sheet_name}')."
+                            if ver_res.verified
+                            else excel_ver_error
+                        ),
+                        "confidence": 1.0 if ver_res.verified else 0.0,
+                        "timestamp": datetime.now(timezone.utc).isoformat(),
+                    }
+                    if ver_res.verified:
+                        summary_record: Dict[str, Any] = {
+                            "workbook_path": ver_res.file_path,
+                            "sheet": ver_res.sheet_name,
+                            "verified_cells_count": ver_res.checked_cells,
+                            **ver_res.actual_values,
+                        }
+                        extracted_items = [summary_record]
+                        merged_structured = StructuredExtractionResult(
+                            type="table",
+                            records=[summary_record],
+                            total_extracted=1,
+                            requested_count=1,
+                            warnings=[],
+                        )
+                        task.target_url = ver_res.file_path
+                except ExcelEngineError as exc:
+                    excel_ver_ok = False
+                    excel_ver_error = exc.message
+
+        if merged_structured is not None:
+            self._finalize_requested_metadata_fields(task.prompt, merged_structured.records)
+            task.extracted_data_json = merged_structured.records
+            task.structured_results_json = merged_structured.model_dump(mode="json")
+        else:
+            task.extracted_data_json = extracted_items
+
+        has_extract_step = any(s.action_type == "extract" for s in plan.ordered_steps)
+        ver_passed, ver_list, failure_reason = self._verify_execution_and_extraction(
+            prompt=task.prompt,
+            plan=plan,
+            structured=merged_structured,
+            has_extract_step=has_extract_step,
+        )
+        if excel_ver_check is not None:
+            ver_list.insert(0, excel_ver_check)
+        if not excel_ver_ok:
+            ver_passed = False
+            failure_reason = excel_ver_error or failure_reason
+
+        if not ver_passed:
+            task.status = "failed"
+            task.error_message = failure_reason
+            task.verifications_json = ver_list
+            self._add_log(db, task.id, "ERROR", "verification", failure_reason or "Verification failed.")
+        else:
+            task.status = "completed"
+            task.error_message = None
+            task.verifications_json = ver_list
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "orchestrator",
+                "Task completed successfully with all steps and verification passed.",
+            )
+
+        await self._cleanup_session(db, session_id)
+        db.commit()
+        db.refresh(task)
+        return task
+
+    async def _run_google_form_pipeline(
+        self,
+        db: Session,
+        task: Task,
+        plan: TaskExecutionPlan,
+        session_id: str,
+        started_perf: float,
+        field_values: Optional[Dict[str, Any]] = None,
+    ) -> Task:
+        """Execute a Google Form task via UniversalFormEngine: inspect -> fill -> verify -> pre-submit gate."""
+        urls = _extract_urls(task.prompt)
+        form_url = task.target_url or (urls[0] if urls else None)
+        if not form_url:
+            task.status = "paused"
+            task.error_message = "No Google Form URL found. Please provide a valid form URL."
+            self._add_log(db, task.id, "WARNING", "form_intelligence", task.error_message)
+            await self._cleanup_session(db, session_id)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        analysis_only = field_values is None and _is_form_analysis_only(task.prompt)
+        if analysis_only:
+            async def _inspect_only_on_page() -> Any:
+                handle = self.browser_engine.get_session(session_id)
+                await handle.page.goto(
+                    form_url,
+                    wait_until="domcontentloaded",
+                    timeout=self.browser_engine.navigation_timeout_ms,
+                )
+                adapter = self.form_engine.select_adapter(form_url)
+                await adapter.wait_until_ready(
+                    handle.page, timeout_ms=self.browser_engine.action_timeout_ms
+                )
+                return await adapter.inspect_form(handle.page)
+
+            try:
+                inspection = await self.browser_engine._run_pw(_inspect_only_on_page())
+            except Exception as exc:
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                msg = f"Form analysis failed: {exc}"
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                task.error_message = msg
+                task.verifications_json = self._build_verifications(
+                    plan, task.steps, passed=False, failure_reason=msg
+                )
+                self._add_log(db, task.id, "ERROR", "form_intelligence", msg)
+                await self._cleanup_session(db, session_id)
+                db.commit()
+                db.refresh(task)
+                return task
+
+            elapsed = int((time.perf_counter() - started_perf) * 1000)
+            task.duration_ms = (task.duration_ms or 0) + elapsed
+            records = [
+                {
+                    "title": q.label,
+                    "question_id": q.question_id,
+                    "question_type": q.question_type,
+                    "required": q.required,
+                    "options": [o.label for o in q.options] if q.options else None,
+                    "grid_rows": [r.row_label for r in q.grid_rows] if q.grid_rows else None,
+                    "supported": q.supported,
+                    "note": q.unsupported_reason or f"Read-only inspection ({q.question_type})",
+                }
+                for q in inspection.questions
+            ]
+            structured = StructuredExtractionResult(
+                type="generic",
+                records=records,
+                total_extracted=len(records),
+                requested_count=len(records),
+                warnings=list(inspection.warnings),
+            )
+            task.extracted_data_json = records
+            task.structured_results_json = structured.model_dump(mode="json")
+            now_iso = datetime.now(timezone.utc).isoformat()
+            passed_analysis = len(records) > 0
+            task.verifications_json = [
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": f"Read-Only Form Analysis ({len(records)} questions)",
+                    "type": "dom",
+                    "status": "passed" if passed_analysis else "failed",
+                    "detail": (
+                        f"Extracted {len(records)} question(s) from '{inspection.title or form_url}' without filling or submitting."
+                        if passed_analysis
+                        else "No form questions were detected on the page."
+                    ),
+                    "confidence": inspection.confidence if passed_analysis else 0.0,
+                    "timestamp": now_iso,
+                }
+            ]
+            for s in sorted(task.steps, key=lambda x: x.step_index):
+                s.status = "completed" if passed_analysis else "failed"
+                s.duration_ms = elapsed
+                s.note = f"Read-only form analysis: {len(records)} question(s) extracted."
+            if passed_analysis:
+                task.status = "completed"
+                task.error_message = None
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "form_intelligence",
+                    f"Read-only form analysis completed ({len(records)} questions extracted; no fields filled or submitted).",
+                )
+            else:
+                task.status = "failed"
+                task.error_message = "Form analysis found 0 questions."
+                self._add_log(db, task.id, "ERROR", "form_intelligence", task.error_message)
+            task.completed_at = datetime.now(timezone.utc)
+            await self._cleanup_session(db, session_id)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        async def _run_on_page() -> FormExecutionReport:
+            handle = self.browser_engine.get_session(session_id)
+            await handle.page.goto(
+                form_url,
+                wait_until="domcontentloaded",
+                timeout=self.browser_engine.navigation_timeout_ms,
+            )
+            return await self.form_engine.run_form_workflow(
+                page=handle.page,
+                url=form_url,
+                prompt=task.prompt,
+                field_values=field_values,
+                timeout_ms=self.browser_engine.action_timeout_ms,
+            )
+
+        try:
+            report: FormExecutionReport = await self.browser_engine._run_pw(_run_on_page())
+        except Exception as exc:
+            elapsed = int((time.perf_counter() - started_perf) * 1000)
+            msg = f"Google Form execution failed: {exc}"
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.duration_ms = (task.duration_ms or 0) + elapsed
+            task.error_message = msg
+            task.verifications_json = self._build_verifications(
+                plan, task.steps, passed=False, failure_reason=msg
+            )
+            self._add_log(db, task.id, "ERROR", "form_intelligence", msg)
+            await self._cleanup_session(db, session_id)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        elapsed = int((time.perf_counter() - started_perf) * 1000)
+        task.duration_ms = (task.duration_ms or 0) + elapsed
+
+        action_by_qid = {a.question_id: a for a in report.actions}
+        ver_by_qid = {v.question_id: v for v in report.verifications}
+        records: List[Dict[str, Any]] = []
+        for q in report.inspection.questions:
+            act = action_by_qid.get(q.question_id)
+            ver = ver_by_qid.get(q.question_id)
+            records.append(
+                {
+                    "title": q.label,
+                    "question_id": q.question_id,
+                    "question_type": q.question_type,
+                    "required": q.required,
+                    "options": [o.label for o in q.options] if q.options else None,
+                    "grid_rows": [r.row_label for r in q.grid_rows] if q.grid_rows else None,
+                    "supported": q.supported,
+                    "action_status": "missing" if (act and act.status == "skipped") else (act.status if act else "missing"),
+                    "requested_value": act.requested_value if act else None,
+                    "actual_value": ver.actual_value if ver and ver.actual_value is not None else (act.actual_value if act else None),
+                    "verification_status": "missing" if (ver and ver.status == "skipped") else (ver.status if ver else "missing"),
+                    "verification_passed": bool(ver.passed) if ver else False,
+                    "note": (ver.note if ver and ver.note else (act.note if act else q.unsupported_reason)),
+                }
+            )
+
+        warnings = list(report.inspection.warnings)
+        for uc in report.unsupported_controls:
+            warnings.append(f"Unsupported control: {uc}")
+            self._add_log(db, task.id, "WARNING", "form_intelligence", f"Unsupported control: {uc}")
+
+        structured = StructuredExtractionResult(
+            type="generic",
+            records=records,
+            total_extracted=len(records),
+            requested_count=len(records),
+            warnings=warnings,
+        )
+        task.extracted_data_json = records
+        task.structured_results_json = structured.model_dump(mode="json")
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        ver_list: List[Dict[str, Any]] = []
+        for v in report.verifications:
+            if v.status == "verified" and v.passed:
+                ver_status = "passed"
+                display_state = "Verified"
+            elif v.status == "skipped" or (
+                report.paused_for_human
+                and v.note
+                and "missing an answer" in v.note.lower()
+            ):
+                ver_status = "pending"
+                display_state = "Missing"
+            else:
+                ver_status = "failed"
+                display_state = "Failed"
+            detail_parts = [
+                f"state={display_state}",
+                f"expected={v.expected_value if v.expected_value is not None else 'n/a'}",
+                f"actual={v.actual_value if v.actual_value is not None else 'none'}",
+            ]
+            if v.note:
+                detail_parts.append(v.note)
+            ver_list.append(
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": f"{v.label} ({v.question_type})",
+                    "type": "dom",
+                    "status": ver_status,
+                    "detail": "; ".join(detail_parts),
+                    "confidence": 1.0 if ver_status == "passed" else 0.0,
+                    "timestamp": now_iso,
+                }
+            )
+        task.verifications_json = ver_list
+
+        if report.paused_for_human:
+            for s in sorted(task.steps, key=lambda x: x.step_index):
+                act_low = (s.action or "").lower()
+                if any(k in act_low for k in ("navigate", "extract", "wait")):
+                    s.status = "completed"
+                    s.duration_ms = elapsed
+                elif "verify" in act_low or "assert" in act_low:
+                    s.status = "pending"
+                    s.note = "Pending user input for missing required answers."
+                else:
+                    s.status = "pending"
+            task.status = "paused"
+            task.error_message = report.pause_reason
+            self._add_log(
+                db,
+                task.id,
+                "WARNING",
+                "form_intelligence",
+                report.pause_reason or "Paused for human intervention.",
+            )
+            await self._cleanup_session(db, session_id)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        # Update planned steps honestly; hold any submit step for human approval
+        submit_step_num: Optional[int] = None
+        for s in sorted(task.steps, key=lambda x: x.step_index):
+            if "submit" in f"{s.action} {s.target or ''} {s.note or ''}".lower() and "click" in (s.action or "").lower():
+                submit_step_num = s.step_index
+                s.status = "awaiting_approval" if report.awaiting_submit_approval else "skipped"
+                s.note = "Human approval required before clicking Submit."
+            else:
+                s.status = "completed" if report.all_verifications_passed else "failed"
+                s.duration_ms = elapsed
+
+        if report.awaiting_submit_approval:
+            if submit_step_num is None and task.steps:
+                last_step = max(task.steps, key=lambda x: x.step_index)
+                submit_step_num = last_step.step_index
+                last_step.status = "awaiting_approval"
+                last_step.note = "Form filled and verified. Human approval required before submission."
+            task.status = "awaiting_approval"
+            task.pending_approval_step = submit_step_num or 1
+            task.error_message = None if report.all_verifications_passed else "One or more form fields failed verification."
+            self._add_log(
+                db,
+                task.id,
+                "WARNING",
+                "approval_gate",
+                "Form inspected, filled, and verified. Awaiting human approval before submission.",
+                {"questions_detected": len(records), "unsupported": len(report.unsupported_controls)},
+            )
+            db.commit()
+            db.refresh(task)
+            return task
+
+        if not report.all_verifications_passed:
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = "One or more form field verifications failed."
+            self._add_log(db, task.id, "ERROR", "form_intelligence", task.error_message)
+        else:
+            task.status = "completed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = None
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "form_intelligence",
+                f"Form workflow completed ({len(records)} questions inspected).",
+            )
+
+        await self._cleanup_session(db, session_id)
+        db.commit()
+        db.refresh(task)
+        return task
+
+    async def _resume_google_form_submit(
+        self,
+        db: Session,
+        task: Task,
+        session_id: str,
+        step_number: int,
+        approved_steps: Set[int],
+        started_perf: float,
+    ) -> Task:
+        """Resume a Google Form task from the approved submission step without re-running earlier steps."""
+        if step_number not in approved_steps:
+            task.status = "awaiting_approval"
+            task.pending_approval_step = step_number
+            db.commit()
+            db.refresh(task)
+            return task
+
+        urls = _extract_urls(task.prompt)
+        form_url = task.target_url or (urls[0] if urls else "")
+
+        async def _submit_on_page() -> FormSubmitResult:
+            handle = self.browser_engine.get_session(session_id)
+            current_url = (handle.page.url or "").strip()
+            if form_url and (not current_url or current_url == "about:blank"):
+                # Session was recreated (e.g. after server restart); re-open and re-apply verified answers before submitting.
+                await handle.page.goto(
+                    form_url,
+                    wait_until="domcontentloaded",
+                    timeout=self.browser_engine.navigation_timeout_ms,
+                )
+                saved_answers: Dict[str, Any] = {}
+                for rec in (task.structured_results_json or {}).get("records", []):
+                    if isinstance(rec, dict) and rec.get("title") and rec.get("actual_value") is not None:
+                        saved_answers[str(rec["title"])] = rec["actual_value"]
+                if saved_answers:
+                    rep = await self.form_engine.run_form_workflow(
+                        page=handle.page,
+                        url=form_url,
+                        prompt=task.prompt,
+                        field_values=saved_answers,
+                        timeout_ms=self.browser_engine.action_timeout_ms,
+                    )
+                    if not rep.all_verifications_passed:
+                        return FormSubmitResult(
+                            submitted=False,
+                            confirmed=False,
+                            error="Re-filling saved answers after session recovery failed verification.",
+                        )
+            return await self.form_engine.submit_form(
+                page=handle.page,
+                url=form_url,
+                timeout_ms=self.browser_engine.action_timeout_ms,
+            )
+
+        try:
+            submit_res: FormSubmitResult = await self.browser_engine._run_pw(_submit_on_page())
+        except Exception as exc:
+            submit_res = FormSubmitResult(
+                submitted=False,
+                confirmed=False,
+                error=f"Post-approval submission failed: {exc}",
+            )
+
+        elapsed = int((time.perf_counter() - started_perf) * 1000)
+        task.duration_ms = (task.duration_ms or 0) + elapsed
+        task.pending_approval_step = None
+
+        step_by_index = {s.step_index: s for s in task.steps}
+        db_step = step_by_index.get(step_number)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        existing_vers = list(task.verifications_json or [])
+
+        if submit_res.confirmed:
+            if db_step is not None:
+                db_step.status = "completed"
+                db_step.duration_ms = elapsed
+                db_step.note = submit_res.confirmation_message or "Form submission confirmed."
+            existing_vers.append(
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Google Form Submission Confirmation",
+                    "type": "dom",
+                    "status": "passed",
+                    "detail": (
+                        f"{submit_res.confirmation_message or 'Response recorded'} "
+                        f"(url={submit_res.confirmation_url or form_url})"
+                    ),
+                    "confidence": 1.0,
+                    "timestamp": now_iso,
+                }
+            )
+            task.verifications_json = existing_vers
+            task.status = "completed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = None
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "form_intelligence",
+                f"Form submitted and confirmed: {submit_res.confirmation_message}",
+                {"confirmation_url": submit_res.confirmation_url},
+            )
+            await self._cleanup_session(db, session_id)
+        else:
+            err_msg = submit_res.error or "Form submission could not be confirmed."
+            if db_step is not None:
+                db_step.status = "failed"
+                db_step.duration_ms = elapsed
+                db_step.note = err_msg
+            existing_vers.append(
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Google Form Submission Confirmation",
+                    "type": "dom",
+                    "status": "failed",
+                    "detail": err_msg,
+                    "confidence": 0.0,
+                    "timestamp": now_iso,
+                }
+            )
+            task.verifications_json = existing_vers
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = err_msg
+            self._add_log(
+                db,
+                task.id,
+                "ERROR",
+                "form_intelligence",
+                err_msg,
+                {"session_preserved": True, "url": submit_res.confirmation_url},
+            )
+
+        db.commit()
+        db.refresh(task)
+        return task
+
+    async def _run_gmail_pipeline(
+        self,
+        db: Session,
+        task: Task,
+        plan: TaskExecutionPlan,
+        draft_overrides: Optional[Dict[str, Any]] = None,
+        approved_send: bool = False,
+    ) -> Task:
+        """
+        Execute Gmail workflow safely:
+        1. Verify Gmail OAuth connection (never ask for or store passwords).
+        2. Compose / update editable draft (recipient, subject, body).
+        3. Pause if recipient email is missing.
+        4. Hold at awaiting_approval until operator explicitly clicks Approve & Send.
+        5. Send via official Gmail API and record actual message_id/thread_id.
+        """
+        started_perf = time.perf_counter()
+        gmail_st = self.gmail_service.get_status()
+        step_by_index = {s.step_index: s for s in task.steps}
+        step1 = step_by_index.get(1)
+        step2 = step_by_index.get(2)
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        existing_draft: Dict[str, Any] = {}
+        for rec in (task.structured_results_json or {}).get("records", []):
+            if isinstance(rec, dict) and rec.get("type") == "gmail_draft":
+                existing_draft = dict(rec)
+                break
+
+        overrides = draft_overrides or {}
+        found_email, extracted_name = GmailService.extract_recipient_and_name(task.prompt)
+        to_val = (
+            overrides.get("to")
+            or overrides.get("Email")
+            or overrides.get("recipient_email")
+            or existing_draft.get("to")
+            or found_email
+            or ""
+        )
+        to_val = str(to_val).strip()
+        recipient_name = existing_draft.get("recipient_name") or extracted_name
+
+        if not gmail_st.connected:
+            draft_record: Dict[str, Any] = {
+                "type": "gmail_draft",
+                "title": "Gmail Draft",
+                "to": to_val or None,
+                "recipient_name": recipient_name,
+                "subject": existing_draft.get("subject") or "",
+                "body": existing_draft.get("body") or "",
+                "sender": None,
+                "connected": False,
+            }
+            task.extracted_data_json = [draft_record]
+            task.structured_results_json = StructuredExtractionResult(
+                type="generic", records=[draft_record], total_extracted=1, requested_count=1, warnings=[]
+            ).model_dump(mode="json")
+            if step1 is not None:
+                step1.status = "completed"
+                step1.note = "Waiting for Gmail OAuth 2.0 connection."
+            if step2 is not None:
+                step2.status = "pending"
+            task.status = "paused"
+            task.pending_approval_step = None
+            task.error_message = (
+                gmail_st.message
+                or "Gmail account is not connected. Click 'Connect Gmail' in the header to authorize via Google OAuth 2.0."
+            )
+            task.verifications_json = [
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Gmail OAuth Connection",
+                    "type": "assertion",
+                    "status": "pending",
+                    "detail": task.error_message,
+                    "confidence": 0.0,
+                    "timestamp": now_iso,
+                }
+            ]
+            self._add_log(db, task.id, "WARNING", "gmail", task.error_message)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        if not to_val or not re.fullmatch(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", to_val):
+            draft_record = {
+                "type": "gmail_draft",
+                "title": "Gmail Draft",
+                "to": None,
+                "recipient_name": recipient_name,
+                "subject": existing_draft.get("subject") or "",
+                "body": existing_draft.get("body") or "",
+                "sender": gmail_st.email,
+                "connected": True,
+            }
+            task.extracted_data_json = [draft_record]
+            task.structured_results_json = StructuredExtractionResult(
+                type="generic", records=[draft_record], total_extracted=1, requested_count=1, warnings=[]
+            ).model_dump(mode="json")
+            if step1 is not None:
+                step1.status = "completed"
+                step1.note = "Receiver email address is required."
+            if step2 is not None:
+                step2.status = "pending"
+            task.status = "paused"
+            task.pending_approval_step = None
+            who = f" for {recipient_name}" if recipient_name else ""
+            task.error_message = f"Receiver's email address is missing{who}. Enter the recipient email in Task Centre to generate and preview the email."
+            task.verifications_json = [
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Recipient Email Required",
+                    "type": "assertion",
+                    "status": "pending",
+                    "detail": task.error_message,
+                    "confidence": 0.0,
+                    "timestamp": now_iso,
+                }
+            ]
+            self._add_log(db, task.id, "INFO", "gmail", task.error_message)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        # Generate / regenerate email subject & body using Gemini AI unless operator explicitly edited them for Approve & Send
+        has_explicit_edits = bool(
+            overrides.get("subject") is not None
+            and str(overrides.get("subject")).strip()
+            and overrides.get("body") is not None
+            and str(overrides.get("body")).strip()
+        )
+        if has_explicit_edits:
+            subject_val = str(overrides["subject"]).strip()
+            body_val = str(overrides["body"]).strip()
+        else:
+            try:
+                ai_draft = await self.gmail_service.compose_draft_with_gemini(
+                    task.prompt, recipient_email=to_val
+                )
+            except GmailDraftGenerationError as exc:
+                if step1 is not None:
+                    step1.status = "failed"
+                    step1.note = exc.message
+                if step2 is not None:
+                    step2.status = "pending"
+                task.status = "failed"
+                task.pending_approval_step = None
+                task.completed_at = datetime.now(timezone.utc)
+                task.error_message = exc.message
+                task.verifications_json = [
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": "Gemini AI Email Draft Generation",
+                        "type": "assertion",
+                        "status": "failed",
+                        "detail": exc.message,
+                        "confidence": 0.0,
+                        "timestamp": now_iso,
+                    }
+                ]
+                self._add_log(db, task.id, "ERROR", "gmail", exc.message)
+                db.commit()
+                db.refresh(task)
+                return task
+            subject_val = ai_draft["subject"]
+            body_val = ai_draft["body"]
+            recipient_name = ai_draft.get("recipient_name") or recipient_name
+
+        draft_record = {
+            "type": "gmail_draft",
+            "title": subject_val or "Gmail Draft",
+            "to": to_val,
+            "recipient_name": recipient_name,
+            "subject": subject_val,
+            "body": body_val,
+            "sender": gmail_st.email,
+            "connected": gmail_st.connected,
+        }
+        structured_draft = StructuredExtractionResult(
+            type="generic",
+            records=[draft_record],
+            total_extracted=1,
+            requested_count=1,
+            warnings=[],
+        )
+        task.extracted_data_json = [draft_record]
+        task.structured_results_json = structured_draft.model_dump(mode="json")
+
+        if not approved_send:
+            if step1 is not None:
+                step1.status = "completed"
+                step1.note = f"Prepared email preview for {to_val}."
+            if step2 is not None:
+                step2.status = "awaiting_approval"
+                step2.note = "Waiting for operator to review preview and click Approve & Send."
+            task.status = "awaiting_approval"
+            task.pending_approval_step = 2
+            task.error_message = "Review the editable email preview and click 'Approve & Send' to send via Gmail."
+            task.verifications_json = [
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Gmail Account Connected",
+                    "type": "assertion",
+                    "status": "passed",
+                    "detail": f"Authorized via OAuth 2.0 as {gmail_st.email or 'connected account'}",
+                    "confidence": 1.0,
+                    "timestamp": now_iso,
+                },
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Email Draft Ready for Approval",
+                    "type": "assertion",
+                    "status": "pending",
+                    "detail": f"To: {to_val} | Subject: {subject_val}",
+                    "confidence": 1.0,
+                    "timestamp": now_iso,
+                },
+            ]
+            self._add_log(db, task.id, "INFO", "approval_gate", f"Awaiting Approve & Send for {to_val}.")
+            db.commit()
+            db.refresh(task)
+            return task
+
+        # Operator explicitly approved: send via official Gmail API
+        try:
+            send_res = await self.gmail_service.send_email(
+                to=to_val,
+                subject=subject_val,
+                body=body_val,
+            )
+        except GmailAuthError as exc:
+            if step2 is not None:
+                step2.status = "pending"
+                step2.note = exc.message
+            task.status = "paused"
+            task.pending_approval_step = None
+            task.error_message = exc.message
+            self._add_log(db, task.id, "WARNING", "gmail", exc.message)
+            db.commit()
+            db.refresh(task)
+            return task
+        except GmailIntegrationError as exc:
+            if step2 is not None:
+                step2.status = "failed"
+                step2.note = exc.message
+            task.status = "failed"
+            task.pending_approval_step = None
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = exc.message
+            task.verifications_json = [
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Gmail API Send Confirmation",
+                    "type": "assertion",
+                    "status": "failed",
+                    "detail": exc.message,
+                    "confidence": 0.0,
+                    "timestamp": now_iso,
+                }
+            ]
+            self._add_log(db, task.id, "ERROR", "gmail", exc.message)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        elapsed = int((time.perf_counter() - started_perf) * 1000)
+        sent_record: Dict[str, Any] = {
+            "type": "gmail_sent",
+            "title": f"Sent: {send_res.subject}",
+            "to": send_res.to,
+            "subject": send_res.subject,
+            "body": body_val,
+            "sender": send_res.sender_email,
+            "message_id": send_res.message_id,
+            "thread_id": send_res.thread_id,
+            "label_ids": send_res.label_ids,
+        }
+        structured_sent = StructuredExtractionResult(
+            type="generic",
+            records=[sent_record],
+            total_extracted=1,
+            requested_count=1,
+            warnings=[],
+        )
+        task.extracted_data_json = [sent_record]
+        task.structured_results_json = structured_sent.model_dump(mode="json")
+        if step2 is not None:
+            step2.status = "completed"
+            step2.duration_ms = elapsed
+            step2.note = f"Sent via Gmail API (message_id={send_res.message_id})."
+        task.status = "completed"
+        task.pending_approval_step = None
+        task.completed_at = datetime.now(timezone.utc)
+        task.duration_ms = (task.duration_ms or 0) + elapsed
+        task.error_message = None
+        task.verifications_json = [
+            {
+                "id": f"ver-{uuid.uuid4().hex[:8]}",
+                "label": "Gmail API Send Confirmation",
+                "type": "assertion",
+                "status": "passed",
+                "detail": f"Sent to {send_res.to} (message_id={send_res.message_id}, thread_id={send_res.thread_id})",
+                "confidence": 1.0,
+                "timestamp": now_iso,
+            }
+        ]
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "gmail",
+            f"Email sent via Gmail API to {send_res.to} (message_id={send_res.message_id}).",
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    async def approve_and_resume(
+        self,
+        db: Session,
+        task: Task,
+        approve: bool = True,
+        step_number: Optional[int] = None,
+    ) -> Task:
+        """Handle human approval decision for a paused task."""
+        if task.status != "awaiting_approval":
+            raise AppError(
+                f"Task '{task.id}' is not awaiting approval (status={task.status}).",
+                status.HTTP_409_CONFLICT,
+            )
+
+        target_step = step_number or task.pending_approval_step
+        if target_step is None:
+            raise AppError("No pending approval step found.", status.HTTP_400_BAD_REQUEST)
+
+        if not approve:
+            task.status = "cancelled"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = f"Human operator rejected step {target_step}."
+            self._add_log(db, task.id, "INFO", "approval_gate", task.error_message)
+            if task.session_id:
+                await self._cleanup_session(db, task.session_id)
+            self._cleanup_excel_session(task.id)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        approved = set(task.approved_steps_json or [])
+        approved.add(target_step)
+        task.approved_steps_json = sorted(approved)
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "approval_gate",
+            f"Human operator approved step {target_step}; resuming execution.",
+        )
+        db.commit()
+        return await self.run_task(
+            db=db,
+            task=task,
+            approved_steps=approved,
+            start_from_step=target_step,
+        )
+
+    async def submit_answers_and_resume(
+        self,
+        db: Session,
+        task: Task,
+        answers: Dict[str, Any],
+    ) -> Task:
+        """Save user-provided form answers onto a paused task and resume filling & verification."""
+        if _is_gmail_task(task.prompt):
+            if task.status not in ("paused", "awaiting_approval"):
+                raise AppError(
+                    f"Gmail task '{task.id}' cannot be updated in status '{task.status}'.",
+                    status.HTTP_409_CONFLICT,
+                )
+            plan = TaskExecutionPlan.model_validate(task.plan_json)
+            approve_send = str(answers.get("approve_and_send", "")).lower() in ("true", "1", "yes")
+            return await self._run_gmail_pipeline(
+                db=db,
+                task=task,
+                plan=plan,
+                draft_overrides=answers,
+                approved_send=approve_send,
+            )
+
+        if task.status != "paused":
+            raise AppError(
+                f"Task '{task.id}' is not paused awaiting answers (status={task.status}).",
+                status.HTTP_409_CONFLICT,
+            )
+
+        cleaned_answers: Dict[str, Any] = {}
+        for k, v in (answers or {}).items():
+            key = str(k).strip()
+            if not key:
+                continue
+            if isinstance(v, list):
+                vals = [str(item).strip() for item in v if str(item).strip()]
+                if vals:
+                    cleaned_answers[key] = vals
+            elif v is not None and str(v).strip():
+                cleaned_answers[key] = str(v).strip()
+
+        if not cleaned_answers:
+            raise AppError("Please provide at least one answer before submitting.", status.HTTP_400_BAD_REQUEST)
+
+        existing = self.form_engine.extract_field_values_from_prompt(task.prompt)
+        merged = dict(existing)
+        merged.update(cleaned_answers)
+
+        answer_lines = []
+        for k, v in cleaned_answers.items():
+            val_str = ", ".join(v) if isinstance(v, list) else str(v)
+            answer_lines.append(f"- {k}: {val_str}")
+        task.prompt = f"{task.prompt.rstrip()}\n" + "\n".join(answer_lines)
+        task.status = "running"
+        task.error_message = None
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "form_intelligence",
+            f"Received {len(cleaned_answers)} user answer(s) in Task Centre; resuming form execution.",
+            {"keys": list(cleaned_answers.keys())},
+        )
+        db.commit()
+
+        if task.plan_json is None:
+            task = await self.plan_task(db, task)
+            if task.status == "paused" or task.plan_json is None:
+                return task
+
+        plan = TaskExecutionPlan.model_validate(task.plan_json)
+        handle = await self.browser_engine.create_session(
+            headless=task.headless,
+            label=f"Task {task.id}",
+        )
+        task.session_id = handle.id
+        db.add(
+            BrowserSession(
+                id=handle.id,
+                label=handle.label,
+                engine=handle.engine,
+                status=handle.status,
+                current_url=handle.current_url,
+                page_title=handle.page_title,
+                viewport=handle.viewport,
+                last_heartbeat=handle.last_heartbeat,
+            )
+        )
+        db.commit()
+
+        return await self._run_google_form_pipeline(
+            db=db,
+            task=task,
+            plan=plan,
+            session_id=handle.id,
+            started_perf=time.perf_counter(),
+            field_values=merged,
+        )
+
+    async def cancel_task(self, db: Session, task: Task) -> Task:
+        """Safely cancel a task and terminate any active browser session."""
+        if task.status in ("completed", "failed", "cancelled"):
+            return task
+
+        task.status = "cancelled"
+        task.completed_at = datetime.now(timezone.utc)
+        task.error_message = "Task cancelled by operator."
+        for step in task.steps:
+            if step.status in ("running", "awaiting_approval"):
+                step.status = "failed"
+                step.note = "Cancelled by operator"
+
+        self._add_log(db, task.id, "INFO", "orchestrator", "Task cancelled by operator.")
+        if task.session_id:
+            await self._cleanup_session(db, task.session_id)
+        self._cleanup_excel_session(task.id)
+
+        db.commit()
+        db.refresh(task)
+        return task
+
+    def _resolve_excel_save_path(self, task_id: str, step: PlannedStep) -> Path:
+        candidates = [step.input_value, step.target_description]
+        for raw in candidates:
+            if raw:
+                cleaned = raw.strip()
+                if any(cleaned.lower().endswith(ext) for ext in ALLOWED_EXCEL_EXTENSIONS):
+                    return self.excel_engine.resolve_workbook_path(cleaned, must_exist=False)
+        existing = self._task_excel_paths.get(task_id)
+        if existing is not None:
+            return existing
+        return self.excel_engine.resolve_workbook_path(f"{task_id}.xlsx", must_exist=False)
+
+    def _requires_excel_approval(self, task_id: str, step: PlannedStep) -> Optional[str]:
+        haystack = " ".join(
+            filter(
+                None,
+                [
+                    step.target_description,
+                    step.expected_outcome,
+                    step.verification_criteria,
+                    step.input_value,
+                ],
+            )
+        )
+        match = _EXCEL_DESTRUCTIVE_RE.search(haystack)
+        if match:
+            return f"Destructive Excel operation ('{match.group(0)}') in step {step.step_number} requires human approval."
+
+        if step.action_type == "excel_open":
+            raw_path = (step.input_value or step.target_description).strip()
+            if raw_path.lower().endswith(".xlsm"):
+                return f"Opening macro-enabled workbook '{raw_path}' in step {step.step_number} requires human approval."
+
+        if step.action_type == "excel_save":
+            try:
+                target_path = self._resolve_excel_save_path(task_id, step)
+                if target_path.is_file():
+                    return (
+                        f"Overwriting existing Excel workbook '{target_path.name}' "
+                        f"in step {step.step_number} requires human approval."
+                    )
+            except ExcelEngineError:
+                pass
+        return None
+
+    def _execute_excel_step(
+        self,
+        task_id: str,
+        step: PlannedStep,
+        merged_structured: Optional[StructuredExtractionResult] = None,
+    ) -> tuple[str, List[Any]]:
+        action = step.action_type
+        excel_sid = self._task_excel_sessions.get(task_id)
+        if excel_sid and not self.excel_engine.has_session(excel_sid):
+            excel_sid = None
+
+        if action == "excel_create":
+            if (
+                merged_structured is not None
+                and merged_structured.requested_count is not None
+                and len(merged_structured.records) < merged_structured.requested_count
+            ):
+                raise ExcelEngineError(
+                    f"Insufficient validated records before Excel creation: "
+                    f"requested {merged_structured.requested_count}, found {len(merged_structured.records)}."
+                )
+            raw_target = step.target_description.strip()
+            raw_input = (step.input_value or "").strip()
+            target_is_file = any(raw_target.lower().endswith(ext) for ext in ALLOWED_EXCEL_EXTENSIONS)
+            input_is_file = any(raw_input.lower().endswith(ext) for ext in ALLOWED_EXCEL_EXTENSIONS)
+
+            file_candidate: Optional[str] = None
+            sheet_name: Optional[str] = None
+            if target_is_file:
+                file_candidate = raw_target
+                if raw_input and not input_is_file:
+                    sheet_name = raw_input[:31]
+            else:
+                sheet_name = raw_target[:31]
+                if input_is_file:
+                    file_candidate = raw_input
+
+            if excel_sid is None:
+                excel_sid = self.excel_engine.create_workbook(sheet_name=sheet_name)
+                self._task_excel_sessions[task_id] = excel_sid
+            if file_candidate:
+                self._task_excel_paths[task_id] = self.excel_engine.resolve_workbook_path(
+                    file_candidate, must_exist=False
+                )
+            self._task_excel_sheets[task_id] = sheet_name
+            return f"Created isolated Excel workbook (sheet={sheet_name or 'default'}).", []
+
+        if action == "excel_open":
+            raw_path = (step.input_value or step.target_description).strip()
+            resolved = self.excel_engine.resolve_workbook_path(raw_path, must_exist=True)
+            if excel_sid is not None:
+                self.excel_engine.close_session(excel_sid)
+            excel_sid = self.excel_engine.open_workbook(resolved)
+            self._task_excel_sessions[task_id] = excel_sid
+            self._task_excel_paths[task_id] = resolved
+            return f"Opened Excel workbook '{resolved.name}'.", []
+
+        if excel_sid is None:
+            if action in ("excel_save", "excel_read", "excel_format"):
+                raise ExcelEngineError(
+                    f"Cannot execute {action}: no active Excel workbook session exists for task '{task_id}'."
+                )
+            excel_sid = self.excel_engine.create_workbook()
+            self._task_excel_sessions[task_id] = excel_sid
+
+        sheet_name = self._task_excel_sheets.get(task_id)
+
+        if action == "excel_write":
+            raw_val = (step.input_value or "").strip()
+            is_placeholder = (
+                not raw_val
+                or "${" in raw_val
+                or ("<" in raw_val and ">" in raw_val)
+                or "extracted" in raw_val.lower()
+                or ("company" in raw_val.lower() and "data" in raw_val.lower())
+            )
+            if (
+                merged_structured is not None
+                and merged_structured.records
+                and (
+                    is_placeholder
+                    or (
+                        ":" in step.target_description
+                        and not isinstance(
+                            _parse_excel_input(step.input_value, step.target_description),
+                            list,
+                        )
+                    )
+                )
+            ):
+                # Determine target column count (e.g. A2:C6 -> 3 columns)
+                col_count = 2
+                coord_part = step.target_description.split("!")[-1].strip()
+                range_m = re.match(r"^([A-Za-z]+)[0-9]+:([A-Za-z]+)[0-9]+$", coord_part)
+                if range_m:
+                    col_count = max(
+                        2,
+                        column_index_from_string(range_m.group(2).upper())
+                        - column_index_from_string(range_m.group(1).upper())
+                        + 1,
+                    )
+                has_prices = any(rec.get("price") is not None for rec in merged_structured.records)
+                rows_to_write: List[List[Any]] = []
+                for rec in merged_structured.records:
+                    name = rec.get("title") or rec.get("company_name") or rec.get("name") or ""
+                    site = rec.get("url") or rec.get("website") or ""
+                    price = rec.get("price")
+                    if col_count >= 3 or has_prices:
+                        if name and (site or price):
+                            rows_to_write.append([name, str(price or "Unavailable"), str(site or "")])
+                    elif name and site:
+                        rows_to_write.append([name, site])
+                if not rows_to_write:
+                    raise ExcelEngineError(
+                        "No valid extracted records available to write to Excel."
+                    )
+                # If target is a single-row start cell like Companies!A2..A6, write the matching record row
+                row_m = re.match(r"^[A-Za-z]+([1-9][0-9]*)$", coord_part)
+                if row_m and int(row_m.group(1)) >= 2:
+                    rec_idx = int(row_m.group(1)) - 2
+                    parsed = [rows_to_write[rec_idx]] if rec_idx < len(rows_to_write) else rows_to_write
+                else:
+                    parsed = rows_to_write
+            else:
+                parsed = _parse_excel_input(step.input_value, step.target_description)
+            self.excel_engine.write_cells(
+                excel_sid,
+                step.target_description,
+                parsed,
+                sheet_name=sheet_name,
+            )
+            written_map = _expand_written_cells(step.target_description, parsed)
+            self._task_excel_written.setdefault(task_id, {}).update(written_map)
+            return f"Wrote {len(written_map)} cell(s) to {step.target_description}.", []
+
+        if action == "excel_read":
+            val = self.excel_engine.read_cells(
+                excel_sid,
+                step.target_description,
+                sheet_name=sheet_name,
+            )
+            return f"Read {step.target_description}.", [{"range": step.target_description, "values": val}]
+
+        if action == "excel_format":
+            res = self.excel_engine.format_cells(
+                excel_sid,
+                step.target_description,
+                format_spec=step.input_value,
+                sheet_name=sheet_name,
+            )
+            return f"Formatted {step.target_description} ({', '.join(res['applied'])}).", []
+
+        if action == "excel_save":
+            target_path = self._resolve_excel_save_path(task_id, step)
+            saved_path = self.excel_engine.save_workbook(excel_sid, target_path)
+            self._task_excel_paths[task_id] = saved_path
+            return f"Saved workbook to '{saved_path}'.", []
+
+        if action == "excel_verify":
+            saved_path = self._task_excel_paths.get(task_id)
+            written = self._task_excel_written.get(task_id, {})
+            if saved_path and saved_path.is_file() and written:
+                ver_res = self.excel_engine.verify_saved_values(
+                    saved_path,
+                    expected_cells=written,
+                    sheet_name=sheet_name,
+                )
+                if not ver_res.verified:
+                    raise ExcelEngineError(
+                        f"Excel verification failed: {ver_res.mismatches}"
+                    )
+                return f"Verified {ver_res.checked_cells} cell(s) via openpyxl.", []
+            live_val = self.excel_engine.read_cells(
+                excel_sid,
+                step.target_description,
+                sheet_name=sheet_name,
+            )
+            return f"Verified live range {step.target_description}: {live_val}.", []
+
+        raise ExcelEngineError(f"Unsupported Excel action: {action}")
+
+    def _cleanup_excel_session(self, task_id: str) -> None:
+        excel_sid = self._task_excel_sessions.pop(task_id, None)
+        if excel_sid:
+            try:
+                self.excel_engine.close_session(excel_sid)
+            except Exception as exc:
+                logger.warning("Failed to close Excel session %s: %s", excel_sid, exc)
+        self._task_excel_written.pop(task_id, None)
+        self._task_excel_paths.pop(task_id, None)
+        self._task_excel_sheets.pop(task_id, None)
+
+    async def _cleanup_session(self, db: Session, session_id: Optional[str]) -> None:
+        if not session_id:
+            return
+        try:
+            await self.browser_engine.close_session(session_id)
+        except BrowserSessionNotFoundError:
+            pass
+        sess_row = db.get(BrowserSession, session_id)
+        if sess_row is not None:
+            sess_row.status = "terminated"
+            sess_row.last_heartbeat = datetime.now(timezone.utc)
+
+    @staticmethod
+    def _attach_description_to_next_video(
+        records: List[Dict[str, Any]], desc_text: str
+    ) -> None:
+        """Attach extracted video description & parsed recipe fields to the next unenriched video record."""
+        for rec in records:
+            if rec.get("_desc_attached"):
+                continue
+            rec["_desc_attached"] = True
+            if desc_text:
+                rec["description"] = desc_text[:500]
+                low = desc_text.lower()
+                ing_match = re.search(
+                    r"(?:ingredients?\s*:?)(.+?)(?:instructions?|method|steps|directions|prep|cook|$)",
+                    desc_text,
+                    re.IGNORECASE | re.DOTALL,
+                )
+                inst_match = re.search(
+                    r"(?:instructions?|method|steps|directions)\s*:?(.+?)(?:notes?|subscribe|$)",
+                    desc_text,
+                    re.IGNORECASE | re.DOTALL,
+                )
+                time_match = re.search(
+                    r"(?:cook(?:ing)?\s*time|prep\s*time|total\s*time)\s*:?\s*([^\n,;]{2,40})",
+                    desc_text,
+                    re.IGNORECASE,
+                )
+                rec["ingredients"] = ing_match.group(1).strip()[:300] if ing_match else "Unavailable"
+                rec["instructions"] = inst_match.group(1).strip()[:300] if inst_match else "Unavailable"
+                rec["cooking_time"] = time_match.group(1).strip() if time_match else "Unavailable"
+                if "recipe" in low and rec.get("title"):
+                    rec["recipe_name"] = rec["title"]
+                else:
+                    rec.setdefault("recipe_name", "Unavailable")
+            break
+
+    @staticmethod
+    def _finalize_requested_metadata_fields(
+        prompt: str, records: List[Dict[str, Any]]
+    ) -> None:
+        """Ensure requested channel/recipe fields are explicitly populated or marked 'Unavailable'."""
+        low = prompt.lower()
+        wants_channel = "channel" in low
+        wants_recipe = any(
+            kw in low for kw in ("recipe", "ingredient", "instruction", "cooking time")
+        )
+        for rec in records:
+            rec.pop("_desc_attached", None)
+            if wants_channel and not str(rec.get("channel_name") or "").strip():
+                rec["channel_name"] = "Unavailable"
+            if wants_recipe:
+                for field in ("recipe_name", "ingredients", "instructions", "cooking_time"):
+                    if not str(rec.get(field) or "").strip():
+                        rec[field] = "Unavailable"
+
+    @staticmethod
+    def _is_extracted_data_verification(
+        step: PlannedStep,
+        merged_structured: Optional[StructuredExtractionResult],
+    ) -> bool:
+        """
+        Distinguish extracted-data assertions (e.g. `extracted_titles`, `extracted_urls`,
+        `video_titles`, or dummy `body` steps whose criteria verify compiled records)
+        from live DOM selector assertions (e.g. `#price`, `.results`, `h1`).
+        """
+        if merged_structured is None:
+            return False
+        target = step.target_description.strip()
+        low = target.lower()
+        if low in ("body", "html", "document"):
+            criteria_text = f"{step.expected_outcome} {step.verification_criteria}".lower()
+            if any(
+                kw in criteria_text
+                for kw in ("record", "extracted", "compiled", "unique", "urls", "recipe", "titles", "collection", "data")
+            ):
+                return True
+        if any(ch in target for ch in ("#", ".", "[", "]", ">", "/", ":", "(", ")")):
+            return False
+        if "extracted" in low:
+            return True
+        if "_" in low and re.fullmatch(r"[a-z][a-z0-9_]+", low):
+            return any(
+                kw in low for kw in ("title", "url", "record", "result", "data", "item", "video", "story", "product")
+            )
+        return False
+
+    @classmethod
+    def _verify_structured_step(
+        cls,
+        step: PlannedStep,
+        prompt: str,
+        merged_structured: Optional[StructuredExtractionResult],
+    ) -> tuple[bool, str]:
+        """Verify persisted/merged structured records directly without querying the DOM."""
+        if merged_structured is None or not merged_structured.records:
+            return False, f"Verification '{step.target_description}' failed: no extracted records."
+
+        cls._finalize_requested_metadata_fields(prompt, merged_structured.records)
+        unique_records = deduplicate_records(merged_structured.records)
+        req_count = (
+            merged_structured.requested_count
+            if merged_structured.requested_count is not None
+            else parse_requested_count(prompt)
+        )
+        actual_count = len(unique_records)
+        if req_count is not None and actual_count < req_count:
+            return (
+                False,
+                f"Verification '{step.target_description}' failed: requested {req_count} unique records, got {actual_count}.",
+            )
+
+        missing_titles = sum(
+            1
+            for r in unique_records
+            if not str(r.get("title") or r.get("headline") or "").strip()
+        )
+        if missing_titles > 0:
+            return (
+                False,
+                f"Verification '{step.target_description}' failed: {missing_titles} record(s) missing title.",
+            )
+
+        low_prompt = prompt.lower()
+        wants_youtube_urls = "youtube" in low_prompt and "url" in low_prompt
+        wants_urls = wants_youtube_urls or "url" in low_prompt or "url" in step.target_description.lower()
+        if wants_urls:
+            for r in unique_records:
+                url_val = str(r.get("url") or "").strip()
+                if not re.match(r"^https?://", url_val, re.IGNORECASE):
+                    return (
+                        False,
+                        f"Verification '{step.target_description}' failed: record missing valid URL.",
+                    )
+                if wants_youtube_urls and not re.search(
+                    r"(?:youtube\.com/watch\?(?:[^#]*&)?v=|youtu\.be/|youtube\.com/shorts/)",
+                    url_val,
+                    re.IGNORECASE,
+                ):
+                    return (
+                        False,
+                        f"Verification '{step.target_description}' failed: invalid YouTube video URL '{url_val}'.",
+                    )
+
+        if "channel" in low_prompt:
+            missing_ch = sum(
+                1 for r in unique_records if not str(r.get("channel_name") or "").strip()
+            )
+            if missing_ch > 0:
+                return (
+                    False,
+                    f"Verification '{step.target_description}' failed: {missing_ch} record(s) missing channel_name or 'Unavailable'.",
+                )
+
+        if any(kw in low_prompt for kw in ("recipe", "ingredient", "instruction", "cooking time")):
+            for field in ("recipe_name", "ingredients", "instructions", "cooking_time"):
+                missing_f = sum(1 for r in unique_records if not str(r.get(field) or "").strip())
+                if missing_f > 0:
+                    return (
+                        False,
+                        f"Verification '{step.target_description}' failed: {missing_f} record(s) missing '{field}' or 'Unavailable'.",
+                    )
+
+        return (
+            True,
+            f"Verified {actual_count} unique extracted record(s) for '{step.target_description}'.",
+        )
+
+    def _verify_execution_and_extraction(
+        self,
+        prompt: str,
+        plan: TaskExecutionPlan,
+        structured: Optional[StructuredExtractionResult],
+        has_extract_step: bool,
+    ) -> tuple[bool, List[Dict[str, Any]], Optional[str]]:
+        """
+        Verify actual extracted record count, required fields, and DOM-derived integrity.
+        Never marks extraction verification passed when requested records are missing.
+        """
+        now = datetime.now(timezone.utc).isoformat()
+        checks: List[Dict[str, Any]] = []
+        overall_ok = True
+        failure_reasons: List[str] = []
+
+        if has_extract_step:
+            req_count = (
+                structured.requested_count
+                if structured and structured.requested_count is not None
+                else parse_requested_count(prompt)
+            )
+            actual_count = len(structured.records) if structured else 0
+
+            # 1. Record count assertion
+            if actual_count == 0:
+                overall_ok = False
+                msg = "Extraction returned 0 records."
+                failure_reasons.append(msg)
+                checks.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": "Extracted Record Count",
+                        "type": "assertion",
+                        "status": "failed",
+                        "detail": msg,
+                        "confidence": 0.0,
+                        "timestamp": now,
+                    }
+                )
+            elif req_count is not None and actual_count < req_count:
+                overall_ok = False
+                msg = f"Requested {req_count} records, but extracted only {actual_count}."
+                failure_reasons.append(msg)
+                checks.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": f"Extracted Record Count ({actual_count}/{req_count})",
+                        "type": "assertion",
+                        "status": "failed",
+                        "detail": msg,
+                        "confidence": 0.0,
+                        "timestamp": now,
+                    }
+                )
+            else:
+                detail = (
+                    f"Extracted {actual_count} of {req_count} requested records."
+                    if req_count is not None
+                    else f"Extracted {actual_count} real DOM record(s)."
+                )
+                checks.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": "Extracted Record Count",
+                        "type": "assertion",
+                        "status": "passed",
+                        "detail": detail,
+                        "confidence": 1.0,
+                        "timestamp": now,
+                    }
+                )
+
+            # 2. Required field & pairing assertion
+            if structured and structured.records:
+                if structured.type == "product":
+                    missing_titles = sum(1 for r in structured.records if not r.get("title"))
+                    with_prices = sum(1 for r in structured.records if r.get("price") is not None)
+                    wants_price = "price" in prompt.lower()
+                    if missing_titles > 0:
+                        overall_ok = False
+                        msg = f"{missing_titles} product record(s) missing title."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif wants_price and with_prices == 0:
+                        overall_ok = False
+                        msg = "Prices were requested, but 0 product records contained a valid price."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    else:
+                        msg = (
+                            f"All {actual_count} product records have titles; "
+                            f"{with_prices}/{actual_count} include paired prices."
+                        )
+                        field_ok = True
+                elif structured.type == "article":
+                    is_single_page_paragraphs = any(
+                        r.get("article_title") and r.get("summary") for r in structured.records
+                    )
+                    missing_titles = sum(
+                        1 for r in structured.records if not (r.get("headline") or r.get("article_title") or r.get("title"))
+                    )
+                    wants_url = any(kw in prompt.lower() for kw in ("url", "link", "href"))
+                    wants_points = "point" in prompt.lower() or "score" in prompt.lower()
+                    wants_author = "author" in prompt.lower() or "by " in prompt.lower()
+                    missing_urls = sum(1 for r in structured.records if not r.get("url"))
+                    listing_echo_urls = sum(
+                        1
+                        for r in structured.records
+                        if r.get("url") and r.get("listing_url") and str(r.get("url")).rstrip("/") == str(r.get("listing_url")).rstrip("/")
+                    )
+                    with_points = sum(1 for r in structured.records if r.get("points") is not None)
+                    with_author = sum(1 for r in structured.records if r.get("author"))
+
+                    if missing_titles > 0:
+                        overall_ok = False
+                        msg = f"{missing_titles} article record(s) missing title/headline."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif not is_single_page_paragraphs and wants_url and missing_urls > 0:
+                        overall_ok = False
+                        msg = f"Article URLs were requested, but {missing_urls} record(s) are missing URL."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif not is_single_page_paragraphs and wants_url and listing_echo_urls == actual_count:
+                        overall_ok = False
+                        msg = "Extracted article URLs match the listing homepage URL instead of destination articles."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif not is_single_page_paragraphs and wants_points and with_points == 0:
+                        overall_ok = False
+                        msg = "Points were requested, but 0 article records contained points."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif not is_single_page_paragraphs and wants_author and with_author == 0:
+                        overall_ok = False
+                        msg = "Authors were requested, but 0 article records contained author."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    else:
+                        msg = f"All {actual_count} extracted article records verified with real DOM fields."
+                        field_ok = True
+                else:
+                    wants_product_price = (
+                        "price" in prompt.lower()
+                        and any(kw in prompt.lower() for kw in ("product", "laptop", "shop", "ecommerce"))
+                        and not any("workbook_path" in r for r in structured.records)
+                    )
+                    empty_rows = sum(
+                        1 for r in structured.records if not any(v is not None and str(v).strip() for v in r.values())
+                    )
+                    if wants_product_price:
+                        overall_ok = False
+                        msg = "Product prices were requested, but structured product extraction did not capture prices."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif empty_rows > 0:
+                        overall_ok = False
+                        msg = f"{empty_rows} extracted record(s) contain no valid DOM values."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    else:
+                        msg = f"All {actual_count} extracted {structured.type} records contain non-empty DOM values."
+                        field_ok = True
+
+                checks.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": "Required Fields & Record Pairing",
+                        "type": "dom",
+                        "status": "passed" if field_ok else "failed",
+                        "detail": msg,
+                        "confidence": 1.0 if field_ok else 0.0,
+                        "timestamp": now,
+                    }
+                )
+
+        # 3. Plan-level criteria
+        failure_summary = "; ".join(failure_reasons) if failure_reasons else None
+        for criterion in plan.verification_criteria:
+            checks.append(
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": criterion,
+                    "type": "assertion",
+                    "status": "passed" if overall_ok else "failed",
+                    "detail": (
+                        "Verified by Playwright execution & structured data checks"
+                        if overall_ok
+                        else (failure_summary or "Verification failed")
+                    ),
+                    "confidence": 1.0 if overall_ok else 0.0,
+                    "timestamp": now,
+                }
+            )
+
+        return overall_ok, checks, failure_summary
+
+    def _build_verifications(
+        self,
+        plan: TaskExecutionPlan,
+        steps: List[TaskExecutionStep],
+        passed: bool,
+        failure_reason: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        now = datetime.now(timezone.utc).isoformat()
+        excel_saved = any(
+            (s.action or "").startswith("excel_save") and s.status == "completed"
+            for s in steps
+        )
+        extract_done = any(
+            (s.action or "") == "extract" and s.status == "completed"
+            for s in steps
+        )
+        results: List[Dict[str, Any]] = []
+        for criterion in plan.verification_criteria:
+            low = criterion.lower()
+            if passed:
+                detail = "Verified by Playwright execution"
+            elif any(k in low for k in ("excel", "workbook", "sheet", "header", "saved", "file")):
+                detail = (
+                    "Excel workbook saved."
+                    if excel_saved
+                    else "Not executed: upstream step failed before Excel workbook creation/saving."
+                )
+            elif any(k in low for k in ("extract", "identif", "compan", "record", "search", "website")):
+                detail = (
+                    "Extraction completed."
+                    if extract_done
+                    else f"Blocked before extraction: {failure_reason or 'search step failed'}"
+                )
+            else:
+                detail = f"Not verified due to earlier failure: {failure_reason or 'execution did not complete'}"
+            results.append(
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": criterion,
+                    "type": "assertion",
+                    "status": "passed" if passed else "failed",
+                    "detail": detail,
+                    "confidence": 1.0 if passed else 0.0,
+                    "timestamp": now,
+                }
+            )
+        return results

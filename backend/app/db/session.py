@@ -1,0 +1,55 @@
+from collections.abc import Generator
+import logging
+
+from sqlalchemy import create_engine, event, text
+from sqlalchemy.engine import Engine
+from sqlalchemy.orm import Session, sessionmaker
+
+from app.core.config import get_settings
+
+logger = logging.getLogger("zoperator.db")
+
+
+def build_engine(database_url: str, echo: bool = False) -> Engine:
+    """Create a SQLAlchemy engine configured for SQLite or PostgreSQL."""
+    is_sqlite = database_url.startswith("sqlite")
+    connect_args = {"check_same_thread": False} if is_sqlite else {}
+    engine_instance = create_engine(
+        database_url,
+        echo=echo,
+        pool_pre_ping=True,
+        connect_args=connect_args,
+    )
+
+    if is_sqlite:
+        @event.listens_for(engine_instance, "connect")
+        def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
+            cursor = dbapi_connection.cursor()
+            cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.close()
+
+    return engine_instance
+
+
+settings = get_settings()
+engine = build_engine(settings.database_url, echo=settings.db_echo)
+SessionLocal = sessionmaker(bind=engine, autoflush=False, autocommit=False, expire_on_commit=False)
+
+
+def get_db() -> Generator[Session, None, None]:
+    """FastAPI dependency yielding a scoped SQLAlchemy session."""
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def check_database_connection(db: Session) -> bool:
+    """Return True if the configured database responds to a lightweight ping."""
+    try:
+        db.execute(text("SELECT 1"))
+        return True
+    except Exception as exc:
+        logger.warning("Database health check failed: %s", exc)
+        return False

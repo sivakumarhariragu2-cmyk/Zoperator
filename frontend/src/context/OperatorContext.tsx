@@ -1,0 +1,1052 @@
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
+import {
+  buildPreviewSteps,
+  buildPreviewVerifications,
+  UI_PREVIEW_SESSION,
+  UI_PREVIEW_WORKFLOWS,
+} from '../data/previewData';
+import { ApiError, apiClient } from '../services/api';
+import type {
+  AppSettings,
+  BrowserSession,
+  BrowserSessionDomSummary,
+  ExecutionMode,
+  GmailStatus,
+  NavSection,
+  SystemHealth,
+  TaskRun,
+  WorkflowTemplate,
+} from '../types/zoperator';
+
+const SETTINGS_STORAGE_KEY = 'zoperator.settings.v1';
+
+const ENV_API_BASE_URL = (
+  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8001'
+).replace(/\/+$/, '');
+
+const ENV_WS_BASE_URL = (
+  import.meta.env.VITE_WS_BASE_URL ||
+  ENV_API_BASE_URL.replace(/^http/i, 'ws')
+).replace(/\/+$/, '');
+
+const DEFAULT_SETTINGS: AppSettings = {
+  apiBaseUrl: ENV_API_BASE_URL,
+  wsBaseUrl: ENV_WS_BASE_URL,
+  defaultMode: 'autonomous',
+  headlessBrowser: true,
+  strictVerification: true,
+  maxStepsPerTask: 25,
+  allowPreviewSimulation: true,
+};
+
+function loadSettings(): AppSettings {
+  try {
+    const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
+    if (!raw) return DEFAULT_SETTINGS;
+    const parsed = JSON.parse(raw) as Partial<AppSettings>;
+    const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    if (
+      import.meta.env.VITE_API_BASE_URL &&
+      (!parsed.apiBaseUrl || parsed.apiBaseUrl === 'http://localhost:8000')
+    ) {
+      merged.apiBaseUrl = ENV_API_BASE_URL;
+      merged.wsBaseUrl = ENV_WS_BASE_URL;
+    }
+    return merged;
+  } catch {
+    return DEFAULT_SETTINGS;
+  }
+}
+
+export interface ToastMessage {
+  id: string;
+  title: string;
+  description?: string;
+  tone: 'emerald' | 'amber' | 'rose' | 'neutral';
+}
+
+interface OperatorContextValue {
+  activeSection: NavSection;
+  setActiveSection: (section: NavSection) => void;
+  commandDraft: string;
+  setCommandDraft: (value: string) => void;
+  executionMode: ExecutionMode;
+  setExecutionMode: (mode: ExecutionMode) => void;
+  systemHealth: SystemHealth;
+  refreshConnection: () => Promise<void>;
+  refreshData: () => Promise<void>;
+  tasks: TaskRun[];
+  busyTaskIds: Record<string, boolean>;
+  activeTaskId: string | null;
+  setActiveTaskId: (id: string | null) => void;
+  activeTask: TaskRun | null;
+  startTask: (prompt: string, mode?: ExecutionMode) => Promise<void>;
+  planTask: (taskId: string) => Promise<void>;
+  runTask: (taskId: string) => Promise<void>;
+  approveTask: (taskId: string, approve: boolean, stepNumber?: number) => Promise<void>;
+  submitTaskAnswers: (
+    taskId: string,
+    answers: Record<string, string | string[]>
+  ) => Promise<void>;
+  cancelTask: (taskId: string) => Promise<void>;
+  deleteTask: (taskId: string) => Promise<void>;
+  workflows: WorkflowTemplate[];
+  addWorkflow: (wf: Omit<WorkflowTemplate, 'id'>) => void;
+  sessions: BrowserSession[];
+  inspectedDomBySession: Record<string, BrowserSessionDomSummary>;
+  startSession: (label?: string) => Promise<BrowserSession | null>;
+  inspectSession: (sessionId: string) => Promise<BrowserSession | null>;
+  navigateSession: (sessionId: string, url: string) => Promise<BrowserSession | null>;
+  refreshSession: (sessionId: string) => Promise<BrowserSession | null>;
+  refreshSessions: () => Promise<void>;
+  stopSession: (sessionId: string) => Promise<void>;
+  controlSession: (
+    sessionId: string,
+    action: 'pause' | 'resume' | 'terminate' | 'screenshot'
+  ) => Promise<void>;
+  settings: AppSettings;
+  updateSettings: (patch: Partial<AppSettings>) => void;
+  settingsOpen: boolean;
+  setSettingsOpen: (open: boolean) => void;
+  toasts: ToastMessage[];
+  dismissToast: (id: string) => void;
+  pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
+  gmailStatus: GmailStatus;
+  gmailBusy: boolean;
+  refreshGmailStatus: () => Promise<void>;
+  connectGmail: () => Promise<void>;
+  disconnectGmail: () => Promise<void>;
+}
+
+const OperatorContext = createContext<OperatorContextValue | undefined>(undefined);
+
+function extractErrorMessage(err: unknown, fallback: string): string {
+  if (err instanceof ApiError) {
+    return err.detail ? `${err.message}: ${err.detail}` : err.message;
+  }
+  if (err instanceof Error) return err.message;
+  return fallback;
+}
+
+export function OperatorProvider({ children }: { children: React.ReactNode }) {
+  const [activeSection, setActiveSection] = useState<NavSection>('dashboard');
+  const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
+  const [commandDraft, setCommandDraft] = useState('');
+  const [executionMode, setExecutionMode] = useState<ExecutionMode>(
+    () => loadSettings().defaultMode
+  );
+  const [systemHealth, setSystemHealth] = useState<SystemHealth>({
+    status: 'connecting',
+    lastCheckedAt: new Date().toISOString(),
+  });
+  const [tasks, setTasks] = useState<TaskRun[]>([]);
+  const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
+  const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
+  const [workflows, setWorkflows] = useState<WorkflowTemplate[]>(UI_PREVIEW_WORKFLOWS);
+  const [sessions, setSessions] = useState<BrowserSession[]>([UI_PREVIEW_SESSION]);
+  const [inspectedDomBySession, setInspectedDomBySession] = useState<
+    Record<string, BrowserSessionDomSummary>
+  >({});
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [gmailStatus, setGmailStatus] = useState<GmailStatus>({
+    configured: false,
+    connected: false,
+    email: null,
+    scopes: [],
+    tokenExpired: false,
+    message: null,
+  });
+  const [gmailBusy, setGmailBusy] = useState(false);
+
+  const previewTimersRef = useRef<number[]>([]);
+
+  const setTaskBusy = useCallback((taskId: string, busy: boolean) => {
+    setBusyTaskIds((prev) => {
+      if (busy) return { ...prev, [taskId]: true };
+      const next = { ...prev };
+      delete next[taskId];
+      return next;
+    });
+  }, []);
+
+  const upsertTask = useCallback((updated: TaskRun) => {
+    setTasks((prev) => {
+      const exists = prev.some((t) => t.id === updated.id);
+      if (exists) {
+        return prev.map((t) => (t.id === updated.id ? updated : t));
+      }
+      return [updated, ...prev];
+    });
+  }, []);
+
+  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4500);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  useEffect(() => {
+    apiClient.updateEndpoints(settings.apiBaseUrl, settings.wsBaseUrl);
+  }, [settings.apiBaseUrl, settings.wsBaseUrl]);
+
+  const pruneTerminatedInspections = useCallback((list: BrowserSession[]) => {
+    const statusById = new Map(list.map((s) => [s.id, s.status]));
+    setInspectedDomBySession((prev) => {
+      let changed = false;
+      const next: Record<string, BrowserSessionDomSummary> = {};
+      for (const [sid, summary] of Object.entries(prev)) {
+        const st = statusById.get(sid);
+        if (st && st !== 'terminated') {
+          next[sid] = summary;
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, []);
+
+  const refreshGmailStatus = useCallback(async () => {
+    try {
+      const st = await apiClient.getGmailStatus();
+      setGmailStatus(st);
+    } catch {
+      // keep existing status when offline
+    }
+  }, []);
+
+  const connectGmail = useCallback(async () => {
+    setGmailBusy(true);
+    try {
+      const res = await apiClient.connectGmail();
+      window.location.href = res.authUrl;
+    } catch (err) {
+      pushToast({
+        title: 'Gmail OAuth Not Ready',
+        description: extractErrorMessage(err, 'Unable to start Google OAuth 2.0 flow'),
+        tone: 'amber',
+      });
+    } finally {
+      setGmailBusy(false);
+    }
+  }, [pushToast]);
+
+  const disconnectGmail = useCallback(async () => {
+    setGmailBusy(true);
+    try {
+      const st = await apiClient.disconnectGmail();
+      setGmailStatus(st);
+      pushToast({ title: 'Gmail Disconnected', tone: 'neutral' });
+    } catch (err) {
+      pushToast({
+        title: 'Disconnect Failed',
+        description: extractErrorMessage(err, 'Unable to disconnect Gmail'),
+        tone: 'rose',
+      });
+    } finally {
+      setGmailBusy(false);
+    }
+  }, [pushToast]);
+
+  useEffect(() => {
+    void refreshGmailStatus();
+    const params = new URLSearchParams(window.location.search);
+    const gmailParam = params.get('gmail');
+    if (gmailParam === 'connected') {
+      const email = params.get('email');
+      pushToast({
+        title: 'Gmail Connected',
+        description: email ? `Authorized as ${email}` : 'Google OAuth 2.0 connected.',
+        tone: 'emerald',
+      });
+      void refreshGmailStatus();
+      window.history.replaceState({}, '', window.location.pathname);
+    } else if (gmailParam === 'error') {
+      pushToast({
+        title: 'Gmail Connection Failed',
+        description: params.get('reason') ?? 'Google OAuth authorization failed.',
+        tone: 'rose',
+      });
+      window.history.replaceState({}, '', window.location.pathname);
+    }
+  }, [pushToast, refreshGmailStatus]);
+
+  const refreshData = useCallback(async () => {
+    const [remoteTasks, remoteWorkflows, remoteSessions] = await Promise.all([
+      apiClient.listTasks().catch(() => null),
+      apiClient.listWorkflows().catch(() => null),
+      apiClient.listSessions().catch(() => null),
+    ]);
+    if (remoteTasks !== null) setTasks(remoteTasks);
+    if (remoteWorkflows !== null && remoteWorkflows.length > 0) {
+      setWorkflows(remoteWorkflows);
+    }
+    if (remoteSessions !== null) {
+      setSessions(remoteSessions);
+      pruneTerminatedInspections(remoteSessions);
+    }
+  }, [pruneTerminatedInspections]);
+
+  const refreshConnection = useCallback(async () => {
+    setSystemHealth((prev) => ({ ...prev, status: 'connecting' }));
+    const health = await apiClient.checkHealth();
+    setSystemHealth(health);
+
+    if (health.status === 'connected') {
+      await refreshData();
+    } else {
+      // Only show preview session placeholder when offline and no real sessions exist
+      setSessions((prev) => (prev.some((s) => !s.isPreview) ? prev : [UI_PREVIEW_SESSION]));
+    }
+  }, [refreshData]);
+
+  useEffect(() => {
+    void refreshConnection();
+    return () => {
+      previewTimersRef.current.forEach((id) => window.clearTimeout(id));
+    };
+  }, [refreshConnection]);
+
+  // Poll backend for live status updates while any real task is active
+  const hasActiveBackendTask = useMemo(
+    () =>
+      systemHealth.status === 'connected' &&
+      tasks.some(
+        (t) =>
+          !t.isPreview &&
+          (t.status === 'queued' || t.status === 'planning' || t.status === 'running')
+      ),
+    [systemHealth.status, tasks]
+  );
+
+  useEffect(() => {
+    if (!hasActiveBackendTask) return;
+    const interval = window.setInterval(() => {
+      void refreshData();
+    }, 1500);
+    return () => window.clearInterval(interval);
+  }, [hasActiveBackendTask, refreshData]);
+
+  const updateSettings = useCallback(
+    (patch: Partial<AppSettings>) => {
+      setSettings((prev) => {
+        const next = { ...prev, ...patch };
+        try {
+          localStorage.setItem(SETTINGS_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore storage quota errors
+        }
+        return next;
+      });
+      if (patch.defaultMode) {
+        setExecutionMode(patch.defaultMode);
+      }
+      pushToast({
+        title: 'Settings saved',
+        description: 'Operator preferences updated.',
+        tone: 'emerald',
+      });
+    },
+    [pushToast]
+  );
+
+  const runPreviewSimulation = useCallback(
+    (prompt: string, mode: ExecutionMode) => {
+      const taskId = `preview-${Date.now()}`;
+      const steps = buildPreviewSteps(prompt);
+      const verifications = buildPreviewVerifications();
+      const startedAt = new Date().toISOString();
+
+      const initialTask: TaskRun = {
+        id: taskId,
+        prompt,
+        mode,
+        status: 'running',
+        createdAt: startedAt,
+        startedAt,
+        sessionId: UI_PREVIEW_SESSION.id,
+        steps: steps.map((s, idx) => (idx === 0 ? { ...s, status: 'running' } : s)),
+        verifications,
+        isPreview: true,
+      };
+
+      setTasks((prev) => [initialTask, ...prev]);
+      setActiveTaskId(taskId);
+      setSessions((prev) =>
+        prev.map((s) =>
+          s.id === UI_PREVIEW_SESSION.id
+            ? {
+                ...s,
+                status: 'active',
+                currentUrl: '',
+                pageTitle: 'Running UI Preview Simulation',
+                lastHeartbeat: new Date().toISOString(),
+              }
+            : s
+        )
+      );
+
+      pushToast({
+        title: 'UI Preview Simulation Started',
+        description: 'FastAPI backend is offline — running labelled UI preview only.',
+        tone: 'amber',
+      });
+
+      steps.forEach((_, stepIndex) => {
+        const delay = (stepIndex + 1) * 1150;
+        const timer = window.setTimeout(() => {
+          setTasks((prev) =>
+            prev.map((task) => {
+              if (task.id !== taskId || task.status === 'cancelled') return task;
+
+              const updatedSteps = task.steps.map((step, idx) => {
+                if (idx < stepIndex + 1) {
+                  return {
+                    ...step,
+                    status: 'completed' as const,
+                    durationMs: 420 + idx * 130,
+                  };
+                }
+                if (idx === stepIndex + 1) {
+                  return { ...step, status: 'running' as const };
+                }
+                return step;
+              });
+
+              const isFinished = stepIndex === steps.length - 1;
+              const updatedVerifications = isFinished
+                ? task.verifications.map((v) => ({ ...v, status: 'passed' as const }))
+                : task.verifications.map((v, vIdx) =>
+                    vIdx <= Math.floor(stepIndex / 2)
+                      ? { ...v, status: 'passed' as const }
+                      : v
+                  );
+
+              return {
+                ...task,
+                status: isFinished ? 'completed' : 'running',
+                completedAt: isFinished ? new Date().toISOString() : undefined,
+                durationMs: isFinished ? delay : undefined,
+                steps: updatedSteps,
+                verifications: updatedVerifications,
+              };
+            })
+          );
+
+          if (stepIndex === steps.length - 1) {
+            setSessions((prev) =>
+              prev.map((s) =>
+                s.id === UI_PREVIEW_SESSION.id
+                  ? {
+                      ...s,
+                      status: 'idle',
+                      currentUrl: '',
+                      pageTitle: 'Preview Simulation Complete',
+                      lastHeartbeat: new Date().toISOString(),
+                    }
+                  : s
+              )
+            );
+          }
+        }, delay);
+
+        previewTimersRef.current.push(timer);
+      });
+    },
+    [pushToast]
+  );
+
+  const planTask = useCallback(
+    async (taskId: string) => {
+      setTaskBusy(taskId, true);
+      try {
+        const updated = await apiClient.planTask(taskId);
+        upsertTask(updated);
+        if (updated.status === 'failed') {
+          pushToast({
+            title: 'AI Planning Failed',
+            description: updated.errorMessage ?? 'Unable to generate execution plan.',
+            tone: 'rose',
+          });
+        } else {
+          pushToast({
+            title: 'Execution Plan Ready',
+            description: `Generated ${updated.steps.length} step(s) via ${updated.plan?.provider ?? 'AI'}.`,
+            tone: 'emerald',
+          });
+        }
+      } catch (err) {
+        pushToast({
+          title: 'Planning Failed',
+          description: extractErrorMessage(err, 'Unable to plan task'),
+          tone: 'rose',
+        });
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, setTaskBusy, upsertTask]
+  );
+
+  const runTask = useCallback(
+    async (taskId: string) => {
+      setTaskBusy(taskId, true);
+      // Mark running in UI while awaiting backend confirmation (never completed)
+      setTasks((prev) =>
+        prev.map((t) => (t.id === taskId ? { ...t, status: 'running' } : t))
+      );
+      try {
+        const updated = await apiClient.runTask(taskId);
+        upsertTask(updated);
+        await refreshData();
+
+        if (updated.status === 'completed') {
+          pushToast({
+            title: 'Task Completed',
+            description: `Executed ${updated.steps.length} step(s) successfully.`,
+            tone: 'emerald',
+          });
+        } else if (updated.status === 'paused') {
+          pushToast({
+            title: 'User Input Required',
+            description:
+              'Missing required form answers. Go to Task Centre to fill the missing answers and resume this task.',
+            tone: 'amber',
+          });
+        } else if (updated.status === 'awaiting_approval') {
+          pushToast({
+            title: 'Human Approval Required',
+            description:
+              updated.errorMessage ??
+              `Step ${updated.pendingApprovalStep ?? ''} requires operator approval.`,
+            tone: 'amber',
+          });
+        } else if (updated.status === 'failed') {
+          pushToast({
+            title: 'Task Execution Failed',
+            description: updated.errorMessage ?? 'Browser execution stopped on error.',
+            tone: 'rose',
+          });
+        }
+      } catch (err) {
+        await refreshData();
+        pushToast({
+          title: 'Execution Request Failed',
+          description: extractErrorMessage(err, 'Backend execution failed'),
+          tone: 'rose',
+        });
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, refreshData, setTaskBusy, upsertTask]
+  );
+
+  const startTask = useCallback(
+    async (prompt: string, mode?: ExecutionMode) => {
+      const trimmed = prompt.trim();
+      if (!trimmed) return;
+      const chosenMode = mode ?? executionMode;
+
+      if (systemHealth.status === 'connected') {
+        try {
+          const created = await apiClient.createTask({
+            prompt: trimmed,
+            mode: chosenMode,
+            headless: settings.headlessBrowser,
+            max_steps: settings.maxStepsPerTask,
+            strict_verification: settings.strictVerification,
+          });
+          upsertTask(created);
+          setActiveTaskId(created.id);
+          setCommandDraft('');
+          pushToast({
+            title: 'Task Queued',
+            description: `Run ${created.id} accepted; starting autonomous pipeline…`,
+            tone: 'emerald',
+          });
+          await runTask(created.id);
+          return;
+        } catch (err) {
+          pushToast({
+            title: 'Backend Dispatch Failed',
+            description: extractErrorMessage(err, 'Unable to reach /api/tasks'),
+            tone: 'rose',
+          });
+          return;
+        }
+      }
+
+      if (!settings.allowPreviewSimulation) {
+        pushToast({
+          title: 'FastAPI Backend Disconnected',
+          description: 'Connect the backend or enable UI Preview Simulation in Settings.',
+          tone: 'rose',
+        });
+        return;
+      }
+
+      setCommandDraft('');
+      runPreviewSimulation(trimmed, chosenMode);
+    },
+    [
+      executionMode,
+      pushToast,
+      runPreviewSimulation,
+      runTask,
+      settings.allowPreviewSimulation,
+      settings.headlessBrowser,
+      settings.maxStepsPerTask,
+      settings.strictVerification,
+      systemHealth.status,
+      upsertTask,
+    ]
+  );
+
+  const approveTask = useCallback(
+    async (taskId: string, approve: boolean, stepNumber?: number) => {
+      setTaskBusy(taskId, true);
+      try {
+        const updated = await apiClient.approveTask(taskId, approve, stepNumber);
+        upsertTask(updated);
+        await refreshData();
+        pushToast({
+          title: approve ? 'Step Approved & Resumed' : 'Step Rejected · Task Cancelled',
+          description: updated.errorMessage ?? `Task status: ${updated.status}`,
+          tone: approve
+            ? updated.status === 'completed'
+              ? 'emerald'
+              : updated.status === 'failed'
+              ? 'rose'
+              : 'amber'
+            : 'neutral',
+        });
+      } catch (err) {
+        pushToast({
+          title: 'Approval Action Failed',
+          description: extractErrorMessage(err, 'Backend approval error'),
+          tone: 'rose',
+        });
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, refreshData, setTaskBusy, upsertTask]
+  );
+
+  const submitTaskAnswers = useCallback(
+    async (taskId: string, answers: Record<string, string | string[]>) => {
+      setTaskBusy(taskId, true);
+      try {
+        const updated = await apiClient.submitTaskAnswers(taskId, answers);
+        upsertTask(updated);
+        await refreshData();
+        pushToast({
+          title:
+            updated.status === 'awaiting_approval'
+              ? 'Answers Verified · Approval Required'
+              : updated.status === 'paused'
+              ? 'Additional Answers Required'
+              : 'Answers Submitted',
+          description: updated.errorMessage ?? `Task status: ${updated.status}`,
+          tone:
+            updated.status === 'awaiting_approval'
+              ? 'emerald'
+              : updated.status === 'failed'
+              ? 'rose'
+              : 'amber',
+        });
+      } catch (err) {
+        pushToast({
+          title: 'Failed to Submit Answers',
+          description: extractErrorMessage(err, 'Could not submit form answers'),
+          tone: 'rose',
+        });
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, refreshData, setTaskBusy, upsertTask]
+  );
+
+  const cancelTask = useCallback(
+    async (taskId: string) => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) return;
+
+      if (!target.isPreview && systemHealth.status === 'connected') {
+        setTaskBusy(taskId, true);
+        try {
+          const updated = await apiClient.cancelTask(taskId);
+          upsertTask(updated);
+          await refreshData();
+          pushToast({ title: 'Task Cancelled', tone: 'neutral' });
+        } catch (err) {
+          pushToast({
+            title: 'Cancel Failed',
+            description: extractErrorMessage(err, 'Backend error'),
+            tone: 'rose',
+          });
+        } finally {
+          setTaskBusy(taskId, false);
+        }
+        return;
+      }
+
+      setTasks((prev) =>
+        prev.map((t) =>
+          t.id === taskId
+            ? {
+                ...t,
+                status: 'cancelled',
+                completedAt: new Date().toISOString(),
+                steps: t.steps.map((s) =>
+                  s.status === 'running' ? { ...s, status: 'failed', note: 'Cancelled by operator' } : s
+                ),
+              }
+            : t
+        )
+      );
+      pushToast({ title: 'Preview task cancelled', tone: 'neutral' });
+    },
+    [pushToast, refreshData, setTaskBusy, systemHealth.status, tasks, upsertTask]
+  );
+
+  const deleteTask = useCallback(
+    async (taskId: string) => {
+      const target = tasks.find((t) => t.id === taskId);
+      if (!target) return;
+
+      if (!target.isPreview && systemHealth.status === 'connected') {
+        setTaskBusy(taskId, true);
+        try {
+          await apiClient.deleteTask(taskId);
+          setTasks((prev) => prev.filter((t) => t.id !== taskId));
+          setActiveTaskId((prev) => (prev === taskId ? null : prev));
+          await refreshData();
+          pushToast({
+            title: 'Task Deleted',
+            description: `Removed ${taskId} and its history.`,
+            tone: 'emerald',
+          });
+        } catch (err) {
+          pushToast({
+            title: 'Delete Failed',
+            description: extractErrorMessage(err, 'Unable to delete task'),
+            tone: 'rose',
+          });
+          throw err;
+        } finally {
+          setTaskBusy(taskId, false);
+        }
+        return;
+      }
+
+      setTasks((prev) => prev.filter((t) => t.id !== taskId));
+      setActiveTaskId((prev) => (prev === taskId ? null : prev));
+      pushToast({ title: 'Preview task removed', tone: 'neutral' });
+    },
+    [pushToast, refreshData, setTaskBusy, systemHealth.status, tasks]
+  );
+
+  const addWorkflow = useCallback(
+    (wf: Omit<WorkflowTemplate, 'id'>) => {
+      const created: WorkflowTemplate = {
+        ...wf,
+        id: `wf-custom-${Date.now()}`,
+      };
+      setWorkflows((prev) => [created, ...prev]);
+      pushToast({
+        title: 'Workflow created',
+        description: `${wf.name} added to library.`,
+        tone: 'emerald',
+      });
+    },
+    [pushToast]
+  );
+
+  const startSession = useCallback(
+    async (label = 'Managed Chromium Session'): Promise<BrowserSession | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to launch a real Chromium session.',
+          tone: 'amber',
+        });
+        return null;
+      }
+      try {
+        const created = await apiClient.startSession(label, settings.headlessBrowser);
+        setSessions((prev) => [created, ...prev.filter((s) => !s.isPreview && s.id !== created.id)]);
+        pushToast({
+          title: 'Browser Session Started',
+          description: `${created.label} is active.`,
+          tone: 'emerald',
+        });
+        return created;
+      } catch (err) {
+        pushToast({
+          title: 'Failed to Start Session',
+          description: extractErrorMessage(err, 'Playwright session error'),
+          tone: 'rose',
+        });
+        return null;
+      }
+    },
+    [pushToast, settings.headlessBrowser, systemHealth.status]
+  );
+
+  const refreshSessions = useCallback(async () => {
+    try {
+      const remote = await apiClient.listSessions();
+      setSessions(remote);
+      pruneTerminatedInspections(remote);
+    } catch (err) {
+      pushToast({
+        title: 'Refresh Sessions Failed',
+        description: extractErrorMessage(err, 'Unable to load browser sessions'),
+        tone: 'rose',
+      });
+    }
+  }, [pruneTerminatedInspections, pushToast]);
+
+  const inspectSession = useCallback(
+    async (sessionId: string): Promise<BrowserSession | null> => {
+      if (systemHealth.status !== 'connected') return null;
+      try {
+        const updated = await apiClient.inspectSession(sessionId);
+        setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+        if (updated.status === 'terminated') {
+          setInspectedDomBySession((prev) => {
+            if (!(sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sessionId];
+            return next;
+          });
+        } else if (updated.domSummary) {
+          setInspectedDomBySession((prev) => ({
+            ...prev,
+            [sessionId]: updated.domSummary!,
+          }));
+        }
+        return updated;
+      } catch (err) {
+        pushToast({
+          title: 'Session Inspect Failed',
+          description: extractErrorMessage(err, 'Unable to inspect session'),
+          tone: 'rose',
+        });
+        throw err;
+      }
+    },
+    [pushToast, systemHealth.status]
+  );
+
+  const navigateSession = useCallback(
+    async (sessionId: string, url: string): Promise<BrowserSession | null> => {
+      if (systemHealth.status !== 'connected') return null;
+      try {
+        const updated = await apiClient.navigateSession(sessionId, url);
+        setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+        return updated;
+      } catch (err) {
+        pushToast({
+          title: 'Navigation Failed',
+          description: extractErrorMessage(err, 'Unable to navigate browser session'),
+          tone: 'rose',
+        });
+        await refreshSessions();
+        return null;
+      }
+    },
+    [pushToast, refreshSessions, systemHealth.status]
+  );
+
+  const refreshSession = useCallback(
+    async (sessionId: string): Promise<BrowserSession | null> => {
+      if (systemHealth.status !== 'connected') return null;
+      try {
+        const updated = await apiClient.refreshSession(sessionId);
+        setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+        return updated;
+      } catch (err) {
+        pushToast({
+          title: 'Page Refresh Failed',
+          description: extractErrorMessage(err, 'Unable to refresh browser page'),
+          tone: 'rose',
+        });
+        await refreshSessions();
+        return null;
+      }
+    },
+    [pushToast, refreshSessions, systemHealth.status]
+  );
+
+  const stopSession = useCallback(
+    async (sessionId: string) => {
+      const target = sessions.find((s) => s.id === sessionId);
+      if (!target) return;
+
+      if (!target.isPreview && systemHealth.status === 'connected') {
+        try {
+          const updated = await apiClient.stopSession(sessionId);
+          setSessions((prev) => prev.map((s) => (s.id === sessionId ? updated : s)));
+          setInspectedDomBySession((prev) => {
+            if (!(sessionId in prev)) return prev;
+            const next = { ...prev };
+            delete next[sessionId];
+            return next;
+          });
+          pushToast({ title: 'Browser Session Stopped', tone: 'neutral' });
+          return;
+        } catch (err) {
+          pushToast({
+            title: 'Stop Session Failed',
+            description: extractErrorMessage(err, 'Backend error'),
+            tone: 'rose',
+          });
+          return;
+        }
+      }
+
+      setSessions((prev) =>
+        prev.map((s) => (s.id === sessionId ? { ...s, status: 'terminated' } : s))
+      );
+    },
+    [pushToast, sessions, systemHealth.status]
+  );
+
+  const controlSession = useCallback(
+    async (
+      sessionId: string,
+      action: 'pause' | 'resume' | 'terminate' | 'screenshot'
+    ) => {
+      if (action === 'terminate') {
+        await stopSession(sessionId);
+        return;
+      }
+      await inspectSession(sessionId);
+    },
+    [inspectSession, stopSession]
+  );
+
+  const activeTask = useMemo(
+    () => tasks.find((t) => t.id === activeTaskId) ?? tasks[0] ?? null,
+    [activeTaskId, tasks]
+  );
+
+  const value = useMemo<OperatorContextValue>(
+    () => ({
+      activeSection,
+      setActiveSection,
+      commandDraft,
+      setCommandDraft,
+      executionMode,
+      setExecutionMode,
+      systemHealth,
+      refreshConnection,
+      refreshData,
+      tasks,
+      busyTaskIds,
+      activeTaskId,
+      setActiveTaskId,
+      activeTask,
+      startTask,
+      planTask,
+      runTask,
+      approveTask,
+      submitTaskAnswers,
+      cancelTask,
+      deleteTask,
+      workflows,
+      addWorkflow,
+      sessions,
+      inspectedDomBySession,
+      startSession,
+      inspectSession,
+      navigateSession,
+      refreshSession,
+      refreshSessions,
+      stopSession,
+      controlSession,
+      settings,
+      updateSettings,
+      settingsOpen,
+      setSettingsOpen,
+      toasts,
+      dismissToast,
+      pushToast,
+      gmailStatus,
+      gmailBusy,
+      refreshGmailStatus,
+      connectGmail,
+      disconnectGmail,
+    }),
+    [
+      activeSection,
+      commandDraft,
+      executionMode,
+      systemHealth,
+      refreshConnection,
+      refreshData,
+      tasks,
+      busyTaskIds,
+      activeTaskId,
+      activeTask,
+      startTask,
+      planTask,
+      runTask,
+      approveTask,
+      submitTaskAnswers,
+      cancelTask,
+      deleteTask,
+      workflows,
+      addWorkflow,
+      sessions,
+      inspectedDomBySession,
+      startSession,
+      inspectSession,
+      navigateSession,
+      refreshSession,
+      refreshSessions,
+      stopSession,
+      controlSession,
+      settings,
+      updateSettings,
+      settingsOpen,
+      toasts,
+      dismissToast,
+      pushToast,
+      gmailStatus,
+      gmailBusy,
+      refreshGmailStatus,
+      connectGmail,
+      disconnectGmail,
+    ]
+  );
+
+  return <OperatorContext.Provider value={value}>{children}</OperatorContext.Provider>;
+}
+
+export function useOperator(): OperatorContextValue {
+  const ctx = useContext(OperatorContext);
+  if (!ctx) {
+    throw new Error('useOperator must be used within OperatorProvider');
+  }
+  return ctx;
+}

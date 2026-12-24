@@ -1,0 +1,42 @@
+# Dependencies & Virtual Environments
+node_modules/
+frontend/node_modules/
+backend/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Build & Cache Artifacts
+dist/
+frontend/dist/
+*.tsbuildinfo
+.pytest_cache/
+backend/.pytest_cache/
+
+# Environment & Local Secrets
+.env
+backend/.env
+frontend/.env
+frontend/.env.local
+.gmail_tokens.json
+backend/.gmail_tokens.json
+
+# Database Files
+*.db
+backend/*.db
+
+# OS & Editor Files
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Vite cache
+.vite/
+
+# Generated Excel files
+backend/workspace_excel/
+
+# Generated test reports
+backend/tests/*_report.json

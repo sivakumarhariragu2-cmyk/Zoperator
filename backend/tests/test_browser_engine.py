@@ -1,0 +1,366 @@
+import asyncio
+from pathlib import Path
+import sys
+from typing import AsyncIterator
+
+from fastapi.testclient import TestClient
+import pytest
+
+from app.schemas.plan import PlannedStep, TaskExecutionPlan
+from app.services.browser_engine import (
+    BrowserActionError,
+    BrowserCrashError,
+    BrowserSessionNotFoundError,
+    BrowserTimeoutError,
+    PlaywrightBrowserEngine,
+    get_browser_engine,
+    requires_human_approval,
+)
+
+SAMPLE_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>Z-Operator Local Test Page</title>
+  <style>
+    body { height: 2200px; font-family: sans-serif; }
+    #footer-anchor { margin-top: 1500px; }
+  </style>
+</head>
+<body>
+  <h1 id="main-heading">Operator Test Console</h1>
+  <label for="search-input">Query</label>
+  <input id="search-input" type="text" placeholder="Enter query" />
+  <button id="submit-btn" type="button" onclick="document.getElementById('status').textContent = 'Submitted: ' + document.getElementById('search-input').value;">
+    Run Query
+  </button>
+  <div id="status">Idle</div>
+  <ul id="items">
+    <li class="item">Alpha Item</li>
+    <li class="item">Beta Item</li>
+  </ul>
+  <div id="footer-anchor">Bottom Section</div>
+</body>
+</html>
+"""
+
+
+@pytest.fixture()
+def local_html_url(tmp_path: Path) -> str:
+    html_file = tmp_path / "test_page.html"
+    html_file.write_text(SAMPLE_HTML, encoding="utf-8")
+    return html_file.as_uri()
+
+
+def _make_plan(steps: list[PlannedStep]) -> TaskExecutionPlan:
+    return TaskExecutionPlan(
+        task_objective="Local browser execution verification",
+        ordered_steps=steps,
+        verification_criteria=["All steps completed without error"],
+    )
+
+
+def test_supported_actions_against_local_html(local_html_url: str) -> None:
+    async def _run() -> None:
+        engine = PlaywrightBrowserEngine(
+            headless=True,
+            navigation_timeout_ms=10000,
+            action_timeout_ms=4000,
+        )
+        try:
+            session = await engine.create_session(label="Local HTML Test")
+            assert session.status == "active"
+
+            plan = _make_plan(
+                [
+                    PlannedStep(
+                        step_number=1,
+                        action_type="navigate",
+                        target_description=local_html_url,
+                        expected_outcome="Local page loads",
+                        verification_criteria="Title matches",
+                    ),
+                    PlannedStep(
+                        step_number=2,
+                        action_type="type",
+                        target_description="#search-input",
+                        input_value="emerald",
+                        expected_outcome="Input populated",
+                        verification_criteria="Value is emerald",
+                    ),
+                    PlannedStep(
+                        step_number=3,
+                        action_type="click",
+                        target_description="#submit-btn",
+                        expected_outcome="Status updates",
+                        verification_criteria="Status shows Submitted: emerald",
+                    ),
+                    PlannedStep(
+                        step_number=4,
+                        action_type="extract",
+                        target_description="#status",
+                        expected_outcome="Extracted status text",
+                        verification_criteria="Contains Submitted: emerald",
+                    ),
+                    PlannedStep(
+                        step_number=5,
+                        action_type="scroll",
+                        target_description="#footer-anchor",
+                        expected_outcome="Scrolled to footer",
+                        verification_criteria="Footer visible",
+                    ),
+                    PlannedStep(
+                        step_number=6,
+                        action_type="verify",
+                        target_description="#footer-anchor",
+                        expected_outcome="Footer anchor visible",
+                        verification_criteria="Footer element is visible",
+                    ),
+                ]
+            )
+
+            result = await engine.execute_plan(session.id, plan)
+            assert result.status == "completed"
+            assert result.awaiting_approval is False
+            assert len(result.step_results) == 6
+            assert all(s.status == "completed" for s in result.step_results)
+            assert result.step_results[3].extracted_data == ["Submitted: emerald"]
+            assert result.step_results[0].page_title == "Z-Operator Local Test Page"
+        finally:
+            await engine.close_all()
+
+    asyncio.run(_run())
+
+
+def test_missing_element_fails_and_never_reports_success(local_html_url: str) -> None:
+    async def _run() -> None:
+        engine = PlaywrightBrowserEngine(headless=True, action_timeout_ms=1000)
+        try:
+            session = await engine.create_session()
+            plan = _make_plan(
+                [
+                    PlannedStep(
+                        step_number=1,
+                        action_type="navigate",
+                        target_description=local_html_url,
+                        expected_outcome="Page loads",
+                        verification_criteria="Loaded",
+                    ),
+                    PlannedStep(
+                        step_number=2,
+                        action_type="click",
+                        target_description="#does-not-exist",
+                        expected_outcome="Should fail",
+                        verification_criteria="N/A",
+                    ),
+                ]
+            )
+            result = await engine.execute_plan(session.id, plan)
+            assert result.status == "failed"
+            assert result.error_message is not None
+            assert result.step_results[-1].status == "failed"
+        finally:
+            await engine.close_all()
+
+    asyncio.run(_run())
+
+
+def test_navigation_and_action_timeouts_and_crash_handling(local_html_url: str) -> None:
+    async def _run() -> None:
+        engine = PlaywrightBrowserEngine(
+            headless=True,
+            navigation_timeout_ms=1000,
+            action_timeout_ms=250,
+        )
+        try:
+            session = await engine.create_session()
+            await engine.execute_step(
+                session.id,
+                PlannedStep(
+                    step_number=1,
+                    action_type="navigate",
+                    target_description=local_html_url,
+                    expected_outcome="Loaded",
+                    verification_criteria="Loaded",
+                ),
+            )
+
+            # Force a hidden element to trigger Playwright wait_for timeout
+            await session.page.evaluate(
+                "document.getElementById('status').style.display = 'none';"
+            )
+            with pytest.raises(BrowserTimeoutError):
+                await engine.execute_step(
+                    session.id,
+                    PlannedStep(
+                        step_number=2,
+                        action_type="verify",
+                        target_description="#status",
+                        expected_outcome="Visible",
+                        verification_criteria="Visible",
+                    ),
+                )
+
+            # Simulate unexpected page close / crash
+            await session.page.close()
+            with pytest.raises(BrowserCrashError):
+                await engine.execute_step(
+                    session.id,
+                    PlannedStep(
+                        step_number=3,
+                        action_type="scroll",
+                        target_description="down",
+                        expected_outcome="Scrolled",
+                        verification_criteria="Scrolled",
+                    ),
+                )
+        finally:
+            await engine.close_all()
+
+    asyncio.run(_run())
+
+
+def test_human_approval_gate_blocks_sensitive_action_until_approved(
+    local_html_url: str,
+) -> None:
+    sensitive_step = PlannedStep(
+        step_number=2,
+        action_type="click",
+        target_description="#submit-btn",
+        expected_outcome="Submit payment checkout form",
+        verification_criteria="Payment submitted",
+    )
+    assert requires_human_approval(sensitive_step) is not None
+
+    async def _run() -> None:
+        engine = PlaywrightBrowserEngine(headless=True)
+        try:
+            session = await engine.create_session()
+            plan = _make_plan(
+                [
+                    PlannedStep(
+                        step_number=1,
+                        action_type="navigate",
+                        target_description=local_html_url,
+                        expected_outcome="Page loads",
+                        verification_criteria="Loaded",
+                    ),
+                    sensitive_step,
+                ]
+            )
+
+            # Without approval: must pause and NOT execute step 2
+            paused = await engine.execute_plan(session.id, plan)
+            assert paused.status == "awaiting_approval"
+            assert paused.awaiting_approval is True
+            assert paused.pending_approval_step == 2
+            assert paused.step_results[1].status == "awaiting_approval"
+
+            # With explicit human approval: step 2 proceeds
+            completed = await engine.execute_plan(
+                session.id, plan, approved_steps={2}
+            )
+            assert completed.status == "completed"
+            assert completed.awaiting_approval is False
+            assert completed.step_results[1].status == "completed"
+        finally:
+            await engine.close_all()
+
+    asyncio.run(_run())
+
+
+def test_session_lifecycle_and_task_execute_api(
+    client: TestClient, local_html_url: str
+) -> None:
+    # 1. Start session via API
+    start_resp = client.post(
+        "/api/sessions",
+        json={"label": "Integration Browser", "headless": True},
+    )
+    assert start_resp.status_code == 201
+    session_data = start_resp.json()
+    session_id = session_data["id"]
+    assert session_data["status"] == "active"
+
+    # 2. Inspect session via API
+    inspect_resp = client.get(f"/api/sessions/{session_id}")
+    assert inspect_resp.status_code == 200
+    assert inspect_resp.json()["id"] == session_id
+
+    # 3. Create task and execute it in the active session
+    create_task_resp = client.post(
+        "/api/tasks",
+        json={"prompt": "Extract items from local HTML page", "mode": "autonomous"},
+    )
+    assert create_task_resp.status_code == 201
+    task_id = create_task_resp.json()["id"]
+
+    exec_resp = client.post(
+        f"/api/tasks/{task_id}/execute",
+        json={
+            "session_id": session_id,
+            "plan": {
+                "task_objective": "Open local HTML and extract list items",
+                "ordered_steps": [
+                    {
+                        "step_number": 1,
+                        "action_type": "navigate",
+                        "target_description": local_html_url,
+                        "expected_outcome": "Loaded",
+                        "verification_criteria": "Loaded",
+                    },
+                    {
+                        "step_number": 2,
+                        "action_type": "extract",
+                        "target_description": "#items .item",
+                        "expected_outcome": "Two items extracted",
+                        "verification_criteria": "Alpha and Beta present",
+                    },
+                ],
+                "verification_criteria": ["Items extracted"],
+            },
+        },
+    )
+    assert exec_resp.status_code == 200
+    executed = exec_resp.json()
+    assert executed["status"] == "completed"
+    assert len(executed["steps"]) == 2
+    assert "Alpha Item" in (executed["steps"][1]["note"] or "")
+
+    # 4. Stop session via API
+    stop_resp = client.post(f"/api/sessions/{session_id}/stop")
+    assert stop_resp.status_code == 200
+    assert stop_resp.json()["status"] == "terminated"
+
+    # Ensure engine cleaned up
+    with pytest.raises(BrowserSessionNotFoundError):
+        get_browser_engine().get_session(session_id)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows SelectorEventLoop test")
+def test_browser_engine_runs_on_windows_selector_event_loop(local_html_url: str) -> None:
+    """Regression: PlaywrightBrowserEngine must work when uvicorn --reload uses SelectorEventLoop."""
+    loop = asyncio.SelectorEventLoop()
+
+    async def _run() -> None:
+        engine = PlaywrightBrowserEngine(headless=True)
+        try:
+            session = await engine.create_session(label="SelectorLoop Test")
+            res = await engine.execute_step(
+                session.id,
+                PlannedStep(
+                    step_number=1,
+                    action_type="navigate",
+                    target_description=local_html_url,
+                    expected_outcome="Loaded",
+                    verification_criteria="Loaded",
+                ),
+            )
+            assert res.status == "completed"
+        finally:
+            await engine.close_all()
+
+    try:
+        loop.run_until_complete(_run())
+    finally:
+        loop.close()
