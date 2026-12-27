@@ -251,6 +251,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
 
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
+        self._http1_browser: Optional[Browser] = None
         self._sessions: Dict[str, BrowserSessionHandle] = {}
         self._dedicated_loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
@@ -354,6 +355,13 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             except Exception:
                 pass
             self._browser = None
+
+        if self._http1_browser is not None:
+            try:
+                await self._http1_browser.close()
+            except Exception:
+                pass
+            self._http1_browser = None
 
         if self._playwright is not None:
             try:
@@ -552,6 +560,43 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 f"{captcha_reason}; stopped safely without attempting bypass."
             )
 
+        # Fallback product-link discovery when outdated e-commerce selectors fail
+        if action_type == "click" and any(
+            marker in candidate.lower()
+            for marker in ("data-id", "_1fqzek", "cgtc98", "/p/", "/dp/", "s-link-style", "product")
+        ):
+            from app.services.cross_website import is_individual_product_url
+
+            page_url_low = (page.url or "").lower()
+            fb_selectors: List[str] = []
+            if "flipkart." in page_url_low:
+                fb_selectors.extend(["div[data-id] a[href*='/p/']", "a.k7wcnx[href*='/p/']", "a[href*='/p/']"])
+            elif "amazon." in page_url_low:
+                fb_selectors.extend(
+                    ["div[data-component-type='s-search-result'] a[href*='/dp/']", "a[href*='/dp/']", "a[href*='/gp/product/']"]
+                )
+            elif "croma." in page_url_low:
+                fb_selectors.extend(["a[href*='/p/']", "li.product-item a[href]"])
+            else:
+                fb_selectors.extend(["a[href*='/p/']", "a[href*='/dp/']", "a[href*='/product/']"])
+
+            for fb_sel in fb_selectors:
+                try:
+                    fb_loc = page.locator(fb_sel).first
+                    if await fb_loc.count() > 0 and await fb_loc.is_visible():
+                        href = (await fb_loc.get_attribute("href") or "").strip()
+                        if href.startswith("/"):
+                            from urllib.parse import urljoin
+
+                            href = urljoin(page.url or "", href)
+                        if href and is_individual_product_url(href):
+                            logger.info("Product-link fallback %s '%s' -> '%s'", action_type, candidate, fb_sel)
+                            if recovery_trace is not None:
+                                recovery_trace.append(f"Fallback product-link recovery '{candidate}' -> '{fb_sel}'")
+                            return fb_loc
+                except PlaywrightError:
+                    continue
+
         if (
             self.stagehand_assistant.is_available()
             and (page.url or "").lower().startswith(("http://", "https://"))
@@ -699,6 +744,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         step: PlannedStep,
         approved: bool = False,
         instruction: str = "",
+        wait_until: Optional[str] = None,
     ) -> StepExecutionResult:
         """Execute a single PlannedStep on the target session's real Chromium page."""
         return await self._run_pw(
@@ -707,6 +753,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 step=step,
                 approved=approved,
                 instruction=instruction,
+                wait_until=wait_until,
             )
         )
 
@@ -716,6 +763,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         step: PlannedStep,
         approved: bool = False,
         instruction: str = "",
+        wait_until: Optional[str] = None,
     ) -> StepExecutionResult:
         handle = self.get_session(session_id)
         if handle.status != "active":
@@ -748,23 +796,188 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         try:
             if step.action_type == "navigate":
                 url = step.target_description.strip()
-                response = await page.goto(
-                    url,
-                    wait_until="domcontentloaded",
-                    timeout=max(self.navigation_timeout_ms, 30000),
+                nav_timeout = max(self.navigation_timeout_ms, 30000)
+                is_cross_website = (
+                    wait_until == "commit"
+                    or str(getattr(handle, "label", "") or "").startswith("Cross-Web ")
                 )
+                initial_wait_until = wait_until or (
+                    "commit" if is_cross_website else "domcontentloaded"
+                )
+                try:
+                    response = await page.goto(
+                        url,
+                        wait_until=initial_wait_until,
+                        timeout=nav_timeout,
+                    )
+                except PlaywrightError as nav_exc:
+                    err_txt = str(nav_exc)
+                    if "ERR_HTTP2_PROTOCOL_ERROR" in err_txt or "ERR_HTTP2_PING_FAILED" in err_txt:
+                        logger.warning(
+                            "HTTP/2 protocol error navigating to '%s'; retrying with commit fallback: %s",
+                            url,
+                            err_txt,
+                        )
+                        recovery_notes.append(
+                            "Retried navigation after ERR_HTTP2_PROTOCOL_ERROR using commit wait_until"
+                        )
+                        await asyncio.sleep(0.5)
+                        try:
+                            response = await page.goto(
+                                url,
+                                wait_until="commit",
+                                timeout=nav_timeout,
+                            )
+                            try:
+                                await page.wait_for_load_state(
+                                    "domcontentloaded",
+                                    timeout=min(nav_timeout, 8000),
+                                )
+                            except PlaywrightTimeoutError:
+                                pass
+                        except PlaywrightError as commit_exc:
+                            commit_err_txt = str(commit_exc)
+                            if (
+                                "ERR_HTTP2_PROTOCOL_ERROR" in commit_err_txt
+                                or "ERR_HTTP2_PING_FAILED" in commit_err_txt
+                            ) and self._playwright is not None:
+                                logger.warning(
+                                    "HTTP/2 commit fallback failed for '%s'; retrying with --disable-http2 browser: %s",
+                                    url,
+                                    commit_err_txt,
+                                )
+                                if self._http1_browser is None or not self._http1_browser.is_connected():
+                                    self._http1_browser = await self._playwright.chromium.launch(
+                                        headless=self.headless,
+                                        args=[
+                                            "--disable-http2",
+                                            "--disable-blink-features=AutomationControlled",
+                                            "--no-sandbox",
+                                        ],
+                                    )
+                                http1_context = await self._http1_browser.new_context(
+                                    viewport={
+                                        "width": self.viewport_width,
+                                        "height": self.viewport_height,
+                                    }
+                                )
+                                http1_page = await http1_context.new_page()
+                                http1_page.set_default_navigation_timeout(nav_timeout)
+                                http1_page.set_default_timeout(self.action_timeout_ms)
+                                old_context = handle.context
+                                handle.context = http1_context
+                                handle.page = http1_page
+                                page = http1_page
+                                try:
+                                    await old_context.close()
+                                except Exception:
+                                    pass
+                                recovery_notes.append(
+                                    "Retried navigation with HTTP/1.1 (--disable-http2) fallback after persistent ERR_HTTP2_PROTOCOL_ERROR"
+                                )
+                                response = await page.goto(
+                                    url,
+                                    wait_until=initial_wait_until,
+                                    timeout=nav_timeout,
+                                )
+                            else:
+                                raise
+                    elif "ERR_ABORTED" in err_txt:
+                        logger.warning(
+                            "Navigation to '%s' aborted by concurrent redirect/navigation; settling and retrying once: %s",
+                            url,
+                            err_txt,
+                        )
+                        await asyncio.sleep(0.6)
+                        try:
+                            await page.wait_for_load_state(
+                                "domcontentloaded",
+                                timeout=min(nav_timeout, 5000),
+                            )
+                        except PlaywrightTimeoutError:
+                            pass
+                        cur_u = (page.url or "").strip()
+                        if url.split("?")[0].rstrip("/") not in cur_u:
+                            response = await page.goto(
+                                url,
+                                wait_until="domcontentloaded",
+                                timeout=nav_timeout,
+                            )
+                    else:
+                        raise
+                if response is not None and response.status in (502, 503, 504):
+                    for retry_idx, backoff_s in enumerate((1.5, 3.0), start=1):
+                        try:
+                            body_snippet = (
+                                await page.evaluate(
+                                    "() => ((document.title || '') + ' ' + (document.body ? document.body.innerText.slice(0, 500) : '')).toLowerCase()"
+                                )
+                                or ""
+                            )
+                        except Exception:
+                            body_snippet = ""
+                        if any(
+                            marker in body_snippet
+                            for marker in ("captcha", "verify you are human", "robot check", "automated access")
+                        ):
+                            raise BrowserActionError(
+                                f"CAPTCHA / anti-bot challenge detected on '{url}' (HTTP {response.status})."
+                            )
+                        logger.warning(
+                            "Transient HTTP %s navigating to '%s'; bounded retry %d/2 after %.1fs",
+                            response.status,
+                            url,
+                            retry_idx,
+                            backoff_s,
+                        )
+                        await asyncio.sleep(backoff_s)
+                        response = await page.goto(
+                            url,
+                            wait_until=initial_wait_until,
+                            timeout=nav_timeout,
+                        )
+                        if response is None or response.status < 400:
+                            recovery_notes.append(
+                                f"Recovered from transient HTTP 503/5xx on '{url}' after {retry_idx} bounded retry(ies)"
+                            )
+                            break
                 if response is not None and response.status >= 400:
+                    if response.status == 403:
+                        raise BrowserActionError(
+                            f"Access restricted / blocked by retailer ('{url}' returned HTTP 403)"
+                        )
                     raise BrowserActionError(
                         f"Navigation to '{url}' returned HTTP {response.status}"
                     )
-                # Ensure streamed/hydrated SPA pages have initial interactive DOM ready
-                try:
-                    if await page.locator("input, button, h1").count() == 0:
+                if is_cross_website:
+                    dom_wait_timeout = min(nav_timeout, 10000)
+                    try:
                         await page.wait_for_load_state(
-                            "load", timeout=min(self.navigation_timeout_ms, 5000)
+                            "domcontentloaded",
+                            timeout=dom_wait_timeout,
                         )
-                except PlaywrightTimeoutError:
-                    pass
+                    except PlaywrightTimeoutError as dom_exc:
+                        has_ready_dom = False
+                        try:
+                            has_ready_dom = await page.locator("input, button, h1").count() > 0
+                        except Exception:
+                            has_ready_dom = False
+                        if not has_ready_dom:
+                            raise BrowserTimeoutError(
+                                f"Cross-Website navigation to '{url}' timed out waiting for DOM readiness after {dom_wait_timeout}ms."
+                            ) from dom_exc
+                        recovery_notes.append(
+                            f"DOM readiness wait exceeded {dom_wait_timeout}ms on '{url}', proceeding with interactive DOM"
+                        )
+                else:
+                    # Ensure streamed/hydrated SPA pages have initial interactive DOM ready
+                    try:
+                        if await page.locator("input, button, h1").count() == 0:
+                            await page.wait_for_load_state(
+                                "load", timeout=min(self.navigation_timeout_ms, 5000)
+                            )
+                    except PlaywrightTimeoutError:
+                        pass
 
             elif step.action_type == "click":
                 if (
@@ -783,6 +996,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     async def _do_click(loc: Locator) -> None:
                         before_pages = len(page.context.pages)
                         await loc.click(timeout=self.action_timeout_ms, no_wait_after=True)
+                        await page.wait_for_timeout(250)
                         if len(page.context.pages) > before_pages:
                             new_tab = page.context.pages[-1]
                             handle.page = new_tab
@@ -884,6 +1098,19 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                         instruction=instruction,
                         wait_timeout_ms=min(self.action_timeout_ms, 3000),
                     )
+                    if not structured_extraction.records:
+                        from app.services.cross_website import is_individual_product_url
+
+                        if is_individual_product_url(page.url or ""):
+                            try:
+                                structured_extraction = await self._extract_pdp_record_from_page(
+                                    page, site_url=page.url or "", max_attempts=2
+                                )
+                                recovery_notes.append(
+                                    f"Recovered product extraction on '{page.url}' using site-specific PDP fallback after empty selector '{step.target_description}'"
+                                )
+                            except BrowserEngineError:
+                                pass
                     if (
                         not structured_extraction.records
                         and self.stagehand_assistant.is_available()
@@ -1040,6 +1267,566 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             raise BrowserActionError(
                 f"Step {step.step_number} ({step.action_type}) failed: {msg}"
             ) from exc
+
+    async def cross_website_search_and_extract(
+        self,
+        session_id: str,
+        *,
+        site_url: str,
+        search_query: str,
+        keywords: List[str],
+    ) -> StructuredExtractionResult:
+        """Search a site for an exact product, open its product page, and extract price/details."""
+        return await self._run_pw(
+            self._cross_website_search_and_extract_impl(
+                session_id=session_id,
+                site_url=site_url,
+                search_query=search_query,
+                keywords=keywords,
+            )
+        )
+
+    async def _cross_website_search_and_extract_impl(
+        self,
+        session_id: str,
+        *,
+        site_url: str,
+        search_query: str,
+        keywords: List[str],
+    ) -> StructuredExtractionResult:
+        from app.services.cross_website import (
+            is_individual_product_url,
+            normalize_price_value,
+            record_matches_product_keywords,
+            score_product_candidate,
+            site_label_from_url,
+        )
+
+        handle = self.get_session(session_id)
+        if handle.status != "active":
+            raise BrowserActionError(
+                f"Browser session '{session_id}' is not active (status={handle.status})."
+            )
+        if handle.page.is_closed():
+            handle.status = "terminated"
+            raise BrowserCrashError(f"Browser page for session '{session_id}' is closed.")
+
+        page = handle.page
+        site_label = site_label_from_url(site_url)
+        current_url = (page.url or site_url or "").strip()
+
+        # 0. Honest anti-bot / Access Denied check (never bypass)
+        try:
+            page_title_low = ((await page.title()) or "").lower()
+            body_head = (
+                await page.evaluate(
+                    "() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 600) : ''"
+                )
+                or ""
+            ).lower()
+            if (
+                "access denied" in page_title_low
+                or "access denied" in body_head
+                or "you don't have permission to access" in body_head
+            ):
+                raise BrowserActionError(
+                    f"Access denied / anti-bot protection on {site_label}."
+                )
+            if "captcha" in body_head or "verify you are human" in body_head:
+                raise BrowserActionError(
+                    f"CAPTCHA / anti-bot challenge detected on {site_label}."
+                )
+        except BrowserActionError:
+            raise
+        except Exception:
+            pass
+
+        # 1. If we are on a homepage / storefront / search page, search and open a matching product page
+        if search_query and not is_individual_product_url(current_url):
+            search_selectors: List[str] = []
+            if "amazon." in site_label:
+                search_selectors.extend(["input#twotabsearchtextbox", "input[name='field-keywords']"])
+            elif "flipkart." in site_label:
+                search_selectors.extend(["input[name='q']", "input[title*='Search' i]"])
+            elif "croma." in site_label:
+                search_selectors.extend(["input#searchV2", "input[placeholder*='looking for' i]"])
+            search_selectors.extend(
+                [
+                    "input[type='search']",
+                    "input[placeholder*='Search' i]",
+                    "input[aria-label*='Search' i]",
+                    "[role='searchbox']",
+                ]
+            )
+
+            search_input = None
+            for sel in search_selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.count() > 0:
+                        try:
+                            await loc.wait_for(state="visible", timeout=2500)
+                        except PlaywrightTimeoutError:
+                            pass
+                        if await loc.is_visible():
+                            search_input = loc
+                            break
+                except Exception:
+                    continue
+
+            if search_input is not None:
+                prev_url = page.url
+                await search_input.fill(search_query, timeout=min(self.action_timeout_ms, 5000))
+                await search_input.press("Enter", no_wait_after=True)
+                try:
+                    await page.wait_for_url(lambda u: u != prev_url, timeout=6000)
+                except PlaywrightTimeoutError:
+                    pass
+                try:
+                    await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                except PlaywrightTimeoutError:
+                    pass
+                await asyncio.sleep(2.0)
+
+            async def _collect_candidate_links() -> List[Dict[str, str]]:
+                try:
+                    return await page.evaluate(
+                        """() => {
+                            const seen = new Set();
+                            const els = [
+                                ...document.querySelectorAll('div[data-id] a[href*="/p/"], a.k7wcnx[href*="/p/"], div[data-component-type="s-search-result"] a[href*="/dp/"], a[href*="/dp/"], a[href*="/gp/product/"], a[href*="/p/"], a[href*="/product/"]'),
+                                ...document.querySelectorAll('a[href]')
+                            ];
+                            const out = [];
+                            for (const a of els) {
+                                if (seen.has(a)) continue;
+                                seen.add(a);
+                                let txt = (a.innerText || a.getAttribute('title') || a.getAttribute('aria-label') || '').trim();
+                                const amzCard = a.closest('div[data-component-type="s-search-result"]');
+                                if (amzCard) {
+                                    const h2Txt = (amzCard.querySelector('h2')?.innerText || '').trim();
+                                    const imgAlt = (amzCard.querySelector('img[alt]')?.getAttribute('alt') || '').trim();
+                                    if (txt.length < 15) {
+                                        txt = (amzCard.innerText || '').trim().slice(0, 280);
+                                    } else {
+                                        const parts = [h2Txt, txt, imgAlt].filter(Boolean);
+                                        txt = parts.join(' ').slice(0, 320);
+                                    }
+                                } else {
+                                    const fkCard = a.closest('div[data-id]');
+                                    if (fkCard && txt.length < 15) {
+                                        txt = (fkCard.innerText || '').trim().slice(0, 280);
+                                    }
+                                }
+                                out.push({
+                                    href: a.href || '',
+                                    text: txt
+                                });
+                                if (out.length >= 200) break;
+                            }
+                            return out;
+                        }"""
+                    )
+                except Exception:
+                    return []
+
+            raw_links = await _collect_candidate_links()
+
+            def _pick_best_product_url(links: List[Dict[str, str]]) -> Optional[str]:
+                best_u: Optional[str] = None
+                best_sc = -10000
+                for link in links or []:
+                    href = str(link.get("href") or "").strip()
+                    text = re.sub(r"\s+", " ", str(link.get("text") or "").strip())
+                    if not href or not is_individual_product_url(href):
+                        continue
+                    if site_label_from_url(href) != site_label:
+                        continue
+                    if not record_matches_product_keywords({"title": text, "url": href}, keywords):
+                        continue
+                    sc = score_product_candidate(text, href, keywords)
+                    if sc > best_sc:
+                        best_sc = sc
+                        best_u = href
+                return best_u
+
+            best_url = _pick_best_product_url(raw_links)
+
+            # Fallback to direct search URL (page 1, then page 2) if homepage search input failed or returned no matching product
+            if not best_url and ("flipkart." in site_label or "amazon." in site_label):
+                from urllib.parse import quote_plus
+
+                base_search = (
+                    f"https://www.amazon.in/s?k={quote_plus(search_query)}"
+                    if "amazon." in site_label
+                    else f"https://www.flipkart.com/search?q={quote_plus(search_query)}"
+                )
+                candidate_search_urls = []
+                if (page.url or "").rstrip("/") != base_search.rstrip("/"):
+                    candidate_search_urls.append(base_search)
+                candidate_search_urls.append(f"{base_search}&page=2")
+
+                for search_url_try in candidate_search_urls:
+                    await self._execute_step_impl(
+                        session_id=session_id,
+                        step=PlannedStep(
+                            step_number=2,
+                            action_type="navigate",
+                            target_description=search_url_try,
+                            expected_outcome=f"Search {site_label} for {search_query}",
+                            verification_criteria="Search results loaded",
+                        ),
+                        approved=True,
+                        wait_until="commit",
+                    )
+                    page = handle.page
+                    if "amazon." in site_label:
+                        try:
+                            await page.locator('div[data-component-type="s-search-result"]').first.wait_for(
+                                state="attached", timeout=6000
+                            )
+                        except PlaywrightTimeoutError:
+                            pass
+                    await asyncio.sleep(1.5)
+                    raw_links = await _collect_candidate_links()
+                    best_url = _pick_best_product_url(raw_links)
+                    if best_url:
+                        break
+
+            if not best_url:
+                raise BrowserActionError(
+                    f"No matching individual product page found for '{search_query}' on {site_label}."
+                )
+
+            # Verify matching element exists on page and its href is an individual product URL before navigating
+            try:
+                from urllib.parse import urlparse as _urlparse
+
+                parsed_best = _urlparse(best_url)
+                best_path = parsed_best.path or ""
+                if best_path:
+                    anchor_loc = page.locator(f"a[href*='{best_path}']").first
+                    if await anchor_loc.count() == 0:
+                        raise BrowserActionError(
+                            f"Matched product link '{best_url}' is no longer present on {site_label}."
+                        )
+                    verified_href = (await anchor_loc.get_attribute("href") or best_url).strip()
+                    if verified_href.startswith("/"):
+                        from urllib.parse import urljoin
+
+                        verified_href = urljoin(page.url or site_url, verified_href)
+                    if not is_individual_product_url(verified_href):
+                        raise BrowserActionError(
+                            f"Matched link '{verified_href}' is not an individual product URL."
+                        )
+            except BrowserActionError:
+                raise
+            except Exception:
+                pass
+
+            nav_res = await self._execute_step_impl(
+                session_id=session_id,
+                step=PlannedStep(
+                    step_number=2,
+                    action_type="navigate",
+                    target_description=best_url,
+                    expected_outcome=f"Open product page on {site_label}",
+                    verification_criteria="Product page loaded",
+                ),
+                approved=True,
+                wait_until="commit",
+            )
+            if nav_res.status != "completed":
+                raise BrowserActionError(
+                    nav_res.error_message or f"Failed to open product page on {site_label}."
+                )
+            page = handle.page
+            await asyncio.sleep(1.5)
+
+        # 2. Extract product fields using site-specific selectors + universal fallbacks with bounded retries
+        return await self._extract_pdp_record_from_page(
+            page, site_url=current_url, max_attempts=2
+        )
+
+    async def _extract_pdp_record_from_page(
+        self,
+        page: Page,
+        *,
+        site_url: str,
+        max_attempts: int = 2,
+    ) -> StructuredExtractionResult:
+        from app.services.cross_website import (
+            is_individual_product_url,
+            normalize_price_value,
+            site_label_from_url,
+        )
+
+        final_url = (page.url or site_url or "").strip()
+        site_label = site_label_from_url(final_url or site_url)
+
+        async def _first_text(selectors: List[str], *, allow_hidden_text: bool = False) -> Optional[str]:
+            for sel in selectors:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.count() == 0:
+                        continue
+                    if sel.startswith("meta"):
+                        val = (await loc.get_attribute("content") or "").strip()
+                    else:
+                        val = re.sub(r"\s+", " ", (await loc.inner_text() or "").strip())
+                        if not val and (allow_hidden_text or ".a-offscreen" in sel or "[itemprop=" in sel):
+                            val = re.sub(r"\s+", " ", (await loc.text_content() or "").strip())
+                    if val:
+                        return val
+                except Exception:
+                    continue
+            return None
+
+        title_selectors: List[str] = []
+        price_selectors: List[str] = []
+        mrp_selectors: List[str] = []
+        rating_selectors: List[str] = []
+        review_count_selectors: List[str] = []
+        avail_selectors: List[str] = []
+
+        if "amazon." in site_label:
+            title_selectors.extend(["#productTitle", "h1#title span"])
+            price_selectors.extend(
+                [
+                    "#corePriceDisplay_desktop_feature_div .a-price.priceToPay .a-offscreen",
+                    ".a-price.priceToPay .a-offscreen",
+                    "#corePriceDisplay_desktop_feature_div .a-price .a-offscreen",
+                    "#priceblock_ourprice",
+                    "#priceblock_dealprice",
+                    ".a-price .a-offscreen",
+                    "#corePriceDisplay_desktop_feature_div .a-price-whole",
+                    ".a-price-whole",
+                ]
+            )
+            mrp_selectors.extend(
+                [
+                    "#corePriceDisplay_desktop_feature_div .basisPrice .a-offscreen",
+                    ".basisPrice .a-offscreen",
+                    ".a-price.a-text-price .a-offscreen",
+                    "span[data-a-strike='true'] .a-offscreen",
+                ]
+            )
+            rating_selectors.extend(
+                [
+                    "#acrPopover [data-hook='rating-out-of-text']",
+                    "span[data-hook='rating-out-of-text']",
+                    "#acrPopover .a-icon-alt",
+                ]
+            )
+            review_count_selectors.extend(
+                [
+                    "#acrCustomerReviewText",
+                    "span[data-hook='total-review-count']",
+                ]
+            )
+            avail_selectors.extend(["#availability span", "#availability"])
+        elif "flipkart." in site_label:
+            title_selectors.extend(["h1", "span.VU-ZEz", "span.B_NuCI", "h1._6EBuvT"])
+            price_selectors.extend(
+                [
+                    "div.v1zwn21n.v1zwn20._1psv1zeb9._1psv1ze0",
+                    "div.v1zwn21n.v1zwn20",
+                    "div.Nx9bqj.CxhGGd",
+                    "div.Nx9bqj",
+                    "div._30jeq3._16Jk6d",
+                    "div._30jeq3",
+                ]
+            )
+            mrp_selectors.extend(
+                [
+                    "div.yRaY8j.A6\\+E6v",
+                    "div.yRaY8j",
+                    "div._3I9_wc._2p6lqe",
+                    "div._3I9_wc",
+                    "div.v1zwn21o.v1zwn29._1psv1zeb9._1psv1ze0",
+                    "div.v1zwn21n.v1zwn2a._1psv1zeb9._1psv1ze0._1psv1ze2c",
+                ]
+            )
+            rating_selectors.extend(
+                [
+                    "div.XQDdHH",
+                    "div._3LWZlK",
+                    "div.v1zwn21n.v1zwn2a._1psv1zeb9._1psv1ze0._1psv1zei3",
+                    "div.v1zwn21n.v1zwn2b._1psv1zeb9._1psv1ze0._1psv1zei3",
+                ]
+            )
+            review_count_selectors.extend(["span.Wphh3N", "span._2_R_DZ"])
+            avail_selectors.extend(["div.Z8JjpR", "div._16FRp0", "button._2KpZ6l._2U9uOA"])
+        elif "croma." in site_label:
+            title_selectors.extend(["h1.pd-title", "h1[data-testid='product-title']"])
+            price_selectors.extend(
+                [
+                    "span#pdp-product-price",
+                    "span.amount[data-testid='new-price']",
+                    "span.amount",
+                    "[data-testid='price']",
+                ]
+            )
+            mrp_selectors.extend([".old-price", "#old-price"])
+            rating_selectors.extend(["span.cp-rating", "[data-testid='rating']"])
+            review_count_selectors.extend(["span.cp-review-count", "[data-testid='review-count']"])
+            avail_selectors.extend([".stock-status", "[data-testid='availability']"])
+
+        title_selectors.extend(["h1", "[itemprop='name']", "meta[property='og:title']"])
+        price_selectors.extend(["[itemprop='price']", "[data-testid*='price' i]", "[class*='price' i]"])
+        rating_selectors.extend(["[itemprop='ratingValue']", "[aria-label*='out of 5' i]", "[class*='rating' i]"])
+        review_count_selectors.extend(["[itemprop='reviewCount']"])
+        avail_selectors.extend(["[itemprop='availability']", "#availability", "[class*='stock' i]"])
+
+        title: Optional[str] = None
+        raw_price: Optional[str] = None
+        raw_mrp: Optional[str] = None
+        rating: Optional[str] = None
+        review_count: Optional[str] = None
+        availability: Optional[str] = None
+
+        for attempt in range(max_attempts):
+            title = await _first_text(title_selectors)
+            raw_price = None
+            for p_sel in price_selectors:
+                cand = await _first_text([p_sel], allow_hidden_text=(".a-offscreen" in p_sel or "[itemprop=" in p_sel))
+                if cand:
+                    cand_clean = cand.rstrip(".").strip()
+                    if ".a-price-whole" in p_sel and cand_clean and not any(sym in cand_clean for sym in ("₹", "$", "€", "Rs")):
+                        cand_clean = f"₹{cand_clean}"
+                    if normalize_price_value(cand_clean) is not None:
+                        raw_price = cand_clean
+                        break
+
+            # Visible currency DOM fallback if site-specific & generic CSS selectors missed
+            if raw_price is None:
+                try:
+                    visible_prices = await page.evaluate(
+                        """() => {
+                            const out = [];
+                            const rx = /^(?:₹|Rs\\.?|\\$|€)\\s*[0-9,]+(?:\\.\\d{1,2})?$/i;
+                            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+                            let node;
+                            while ((node = walker.nextNode()) && out.length < 10) {
+                                if (node.children.length !== 0) continue;
+                                const txt = (node.innerText || '').trim();
+                                if (!rx.test(txt)) continue;
+                                const style = window.getComputedStyle(node);
+                                if (style.textDecorationLine && style.textDecorationLine.includes('line-through')) continue;
+                                const rect = node.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.top < 900) {
+                                    out.push(txt);
+                                }
+                            }
+                            return out;
+                        }"""
+                    )
+                    for vp in visible_prices or []:
+                        if normalize_price_value(vp) is not None:
+                            raw_price = vp.strip()
+                            break
+                except Exception:
+                    pass
+
+            raw_mrp = None
+            from app.services.dom_intelligence import parse_price_and_currency as _parse_p
+
+            sell_num_s, _ = _parse_p(raw_price or "")
+            sell_num = float(sell_num_s) if sell_num_s else 0.0
+            for m_sel in mrp_selectors:
+                m_cand = await _first_text([m_sel], allow_hidden_text=(".a-offscreen" in m_sel))
+                if m_cand and normalize_price_value(m_cand) is not None:
+                    m_num_s, _ = _parse_p(m_cand)
+                    m_num = float(m_num_s) if m_num_s else 0.0
+                    if m_num > sell_num:
+                        raw_mrp = m_cand.strip()
+                        break
+            if raw_mrp is None:
+                try:
+                    strike_prices = await page.evaluate(
+                        """() => {
+                            const out = [];
+                            const rx = /^(?:₹|Rs\\.?|\\$|€)\\s*[0-9,]+(?:\\.\\d{1,2})?$/i;
+                            const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_ELEMENT);
+                            let node;
+                            while ((node = walker.nextNode()) && out.length < 5) {
+                                if (node.children.length !== 0) continue;
+                                const txt = (node.innerText || '').trim();
+                                if (!rx.test(txt)) continue;
+                                const style = window.getComputedStyle(node);
+                                if (!style.textDecorationLine || !style.textDecorationLine.includes('line-through')) continue;
+                                const rect = node.getBoundingClientRect();
+                                if (rect.width > 0 && rect.height > 0 && rect.top >= 0 && rect.top < 900) {
+                                    out.push(txt);
+                                }
+                            }
+                            return out;
+                        }"""
+                    )
+                    for sp in strike_prices or []:
+                        if normalize_price_value(sp) is not None and sp.strip() != raw_price:
+                            raw_mrp = sp.strip()
+                            break
+                except Exception:
+                    pass
+
+            rating = await _first_text(rating_selectors, allow_hidden_text=True)
+            review_count = await _first_text(review_count_selectors, allow_hidden_text=True)
+            availability = await _first_text(avail_selectors)
+
+            # Flipkart / Amazon visible text fallbacks for review count & availability
+            if not review_count or not availability:
+                try:
+                    pdp_meta = await page.evaluate(
+                        """() => {
+                            const txt = (document.body && document.body.innerText) ? document.body.innerText.slice(0, 6000) : '';
+                            const fkRev = txt.match(/([0-9,]+)\\s+Ratings?\\s*&\\s*([0-9,]+)\\s+Reviews?/i);
+                            const unavail = /\\b(Currently unavailable|Sold Out|Out of [Ss]tock)\\b/i.test(txt);
+                            const buyBtn = Array.from(document.querySelectorAll('button, input[type="submit"]')).some(
+                                el => /\\b(Add to [Cc]art|Buy [Nn]ow)\\b/i.test((el.innerText || el.value || '').trim())
+                            );
+                            return {
+                                fkReviews: fkRev ? `${fkRev[1]} Ratings & ${fkRev[2]} Reviews` : null,
+                                unavail,
+                                buyBtn
+                            };
+                        }"""
+                    )
+                    if not review_count and pdp_meta.get("fkReviews"):
+                        review_count = pdp_meta["fkReviews"]
+                    if not availability:
+                        if pdp_meta.get("unavail"):
+                            availability = "Out of stock"
+                        elif pdp_meta.get("buyBtn"):
+                            availability = "In stock"
+                except Exception:
+                    pass
+
+            if title and raw_price is not None:
+                break
+            if attempt < max_attempts - 1:
+                await asyncio.sleep(1.0)
+
+        final_url = (page.url or site_url or "").strip()
+        if not title or not is_individual_product_url(final_url):
+            raise BrowserActionError(
+                f"Could not extract a valid individual product record from {site_label}."
+            )
+
+        record: Dict[str, Any] = {
+            "title": title,
+            "price": raw_price,
+            "mrp": raw_mrp,
+            "rating": rating,
+            "review_count": review_count,
+            "availability": availability,
+            "url": final_url,
+        }
+        return StructuredExtractionResult(
+            type="product",
+            records=[record],
+            total_extracted=1,
+        )
 
     async def execute_plan(
         self,

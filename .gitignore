@@ -21,6 +21,7 @@ frontend/.env
 frontend/.env.local
 .gmail_tokens.json
 backend/.gmail_tokens.json
+backend/workspace_documents/
 
 # Database Files
 *.db

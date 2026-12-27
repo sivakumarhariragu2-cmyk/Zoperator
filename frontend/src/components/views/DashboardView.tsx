@@ -17,7 +17,6 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useOperator } from '../../context/OperatorContext';
-import { SUGGESTED_COMMANDS } from '../../data/previewData';
 import type { ExecutionMode } from '../../types/zoperator';
 import { ZEmblem3D } from '../brand/ZEmblem3D';
 import { EmeraldWaveform } from '../ui/EmeraldWaveform';
@@ -35,6 +34,7 @@ export const DashboardView: React.FC = () => {
     approveTask,
     cancelTask,
     tasks,
+    workflows,
     busyTaskIds,
     activeTask,
     setActiveTaskId,
@@ -83,6 +83,7 @@ export const DashboardView: React.FC = () => {
       : null;
 
   const isBackendConnected = systemHealth.status === 'connected';
+  const savedWorkflows = workflows.filter((wf) => !wf.isPreview);
   const primarySession = sessions.find((s) => !s.isPreview) ?? (isBackendConnected ? null : sessions[0] ?? null);
   const hasRealSession = Boolean(primarySession && !primarySession.isPreview);
   const isRunningAny = runningTasks.length > 0;
@@ -249,34 +250,58 @@ export const DashboardView: React.FC = () => {
           </div>
         </form>
 
-        {/* Suggested Task Shortcut Chips */}
+        {/* Suggested Tasks from Saved User Workflows */}
         <div className="mt-5">
-          <div className="mb-2.5 flex items-center gap-1.5 text-[11px] font-medium text-zinc-400">
-            <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
-            Suggested tasks
+          <div className="mb-2.5 flex items-center justify-between gap-2 text-[11px] font-medium text-zinc-400">
+            <span className="inline-flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-emerald-400" />
+              Suggested tasks
+            </span>
+            {savedWorkflows.length > 0 && (
+              <span className="font-mono text-[10px] text-zinc-500">
+                {savedWorkflows.length} saved
+              </span>
+            )}
           </div>
-          <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
-            {SUGGESTED_COMMANDS.map((item) => (
+
+          {savedWorkflows.length === 0 ? (
+            <div className="flex flex-col items-start justify-between gap-3 rounded-xl border border-dashed border-white/[0.08] bg-white/[0.015] px-4 py-3.5 sm:flex-row sm:items-center">
+              <p className="text-xs text-zinc-400">
+                No saved workflows yet. Create a workflow to see your reusable tasks here.
+              </p>
               <button
-                key={item.id}
                 type="button"
-                onClick={() => applySuggestion(item.prompt)}
-                className="group rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-left transition-all hover:border-emerald-500/35 hover:bg-emerald-500/[0.06]"
+                onClick={() => setActiveSection('workflows')}
+                className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/12 px-3 py-1.5 text-[11px] font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
               >
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-semibold text-zinc-100 group-hover:text-emerald-200">
-                    {item.label}
-                  </span>
-                  <span className="rounded-md bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
-                    {item.estimatedTime}
-                  </span>
-                </div>
-                <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-400">
-                  {item.prompt}
-                </p>
+                Go to Workflows
+                <ArrowRight className="h-3 w-3" />
               </button>
-            ))}
-          </div>
+            </div>
+          ) : (
+            <div className="grid gap-2.5 sm:grid-cols-2 xl:grid-cols-4">
+              {savedWorkflows.map((wf) => (
+                <button
+                  key={wf.id}
+                  type="button"
+                  onClick={() => applySuggestion(wf.promptTemplate)}
+                  className="group rounded-xl border border-white/[0.07] bg-white/[0.02] p-3 text-left transition-all hover:border-emerald-500/35 hover:bg-emerald-500/[0.06]"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="truncate text-xs font-semibold text-zinc-100 group-hover:text-emerald-200">
+                      {wf.name}
+                    </span>
+                    <span className="shrink-0 rounded-md bg-white/[0.04] px-1.5 py-0.5 font-mono text-[10px] text-zinc-400">
+                      {wf.estimatedDuration}
+                    </span>
+                  </div>
+                  <p className="mt-1.5 line-clamp-2 text-[11px] leading-relaxed text-zinc-400">
+                    {wf.promptTemplate}
+                  </p>
+                </button>
+              ))}
+            </div>
+          )}
         </div>
       </GlassCard>
 

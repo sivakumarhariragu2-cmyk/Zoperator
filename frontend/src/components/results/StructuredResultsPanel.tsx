@@ -449,24 +449,51 @@ export const StructuredResultsPanel: React.FC<StructuredResultsPanelProps> = ({
       ) : (
         <div className="space-y-2.5">
           {records.map((rec, idx) => {
+            const normVals =
+              rec.normalized_values && typeof rec.normalized_values === 'object'
+                ? (rec.normalized_values as Record<string, unknown>)
+                : rec.normalizedValues && typeof rec.normalizedValues === 'object'
+                ? (rec.normalizedValues as Record<string, unknown>)
+                : undefined;
+            const origVals =
+              rec.original_values && typeof rec.original_values === 'object'
+                ? (rec.original_values as Record<string, unknown>)
+                : rec.originalValues && typeof rec.originalValues === 'object'
+                ? (rec.originalValues as Record<string, unknown>)
+                : undefined;
+            const cleanPlainUrl = (raw: unknown): string | null => {
+              if (typeof raw !== 'string') return null;
+              let s = raw.trim();
+              if (!s) return null;
+              const md = /^\[[^\]]*\]\(\s*(https?:\/\/[^)\s]+)\s*\)$/i.exec(s);
+              if (md) s = md[1].trim();
+              return s || null;
+            };
+            const rawTitleCandidate =
+              rec.article_title ??
+              rec.title ??
+              rec.headline ??
+              rec.value ??
+              normVals?.title ??
+              origVals?.title;
             const rawTitle =
-              typeof rec.article_title === 'string' && rec.article_title.trim()
-                ? rec.article_title.trim()
-                : typeof rec.title === 'string' && rec.title.trim()
-                ? rec.title.trim()
-                : typeof rec.headline === 'string' && rec.headline.trim()
-                ? rec.headline.trim()
-                : typeof rec.value === 'string' && rec.value.trim()
-                ? rec.value.trim()
+              typeof rawTitleCandidate === 'string' && rawTitleCandidate.trim()
+                ? rawTitleCandidate.trim()
                 : null;
             const title = rawTitle ?? (type === 'article' ? null : `Record ${idx + 1}`);
             const isLong = Boolean(title && title.length > 110);
             const expanded = Boolean(expandedRows[idx]);
             const displayTitle =
               title && isLong && !expanded ? `${title.slice(0, 110).trim()}…` : title;
+            const priceCandidate = rec.price ?? normVals?.price ?? origVals?.price;
             const priceLabel =
-              type === 'product' ? formatPriceDisplay(rec.price, rec.currency) : null;
-            const url = typeof rec.url === 'string' && rec.url.trim() ? rec.url.trim() : null;
+              type === 'product' ? formatPriceDisplay(priceCandidate, rec.currency) : null;
+            const url =
+              cleanPlainUrl(rec.url) ??
+              cleanPlainUrl(rec.record_url) ??
+              cleanPlainUrl(rec.recordUrl) ??
+              cleanPlainUrl(normVals?.url) ??
+              cleanPlainUrl(origVals?.url);
             const discussionUrl =
               typeof rec.discussion_url === 'string' && rec.discussion_url.trim()
                 ? rec.discussion_url.trim()

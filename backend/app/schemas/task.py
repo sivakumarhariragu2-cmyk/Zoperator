@@ -7,7 +7,7 @@ from app.schemas.common import CamelModel
 from app.schemas.extraction import StructuredExtractionResult
 from app.schemas.plan import TaskExecutionPlan
 
-ExecutionMode = Literal["autonomous", "supervised", "verify-only"]
+ExecutionMode = Literal["autonomous", "supervised", "verify-only", "cross_website"]
 TaskStatus = Literal[
     "queued",
     "planning",
@@ -15,6 +15,7 @@ TaskStatus = Literal[
     "running",
     "paused",
     "completed",
+    "partial_success",
     "failed",
     "cancelled",
 ]
@@ -70,6 +71,8 @@ class TaskResponse(CamelModel):
     completed_at: Optional[datetime] = None
     duration_ms: Optional[int] = None
     session_id: Optional[str] = None
+    workflow_id: Optional[str] = None
+    parent_task_id: Optional[str] = None
     target_url: Optional[str] = None
     steps: List[TaskStepResponse] = Field(default_factory=list)
     verifications: List[VerificationCheckSchema] = Field(
@@ -117,3 +120,70 @@ class TaskAnswersRequest(BaseModel):
     """Request payload for POST /api/tasks/{task_id}/answers."""
 
     answers: Dict[str, Any] = Field(..., min_length=1)
+
+
+class TaskReplayRequest(CamelModel):
+    """Optional overrides when replaying a task from its stored plan."""
+
+    headless: Optional[bool] = None
+    strict_verification: Optional[bool] = None
+    auto_run: bool = True
+
+
+class TaskStepReplayRequest(CamelModel):
+    """Optional overrides when replaying a task starting from a specific step."""
+
+    headless: Optional[bool] = None
+    strict_verification: Optional[bool] = None
+    auto_run: bool = True
+
+
+class TaskReplayResponse(CamelModel):
+    """Response payload for POST /api/tasks/{task_id}/replay."""
+
+    replay_task_id: str
+    parent_task_id: str
+    status: str
+    task: TaskResponse
+
+
+class TaskContinueRequest(CamelModel):
+    """Request payload for POST /api/tasks/{task_id}/continue."""
+
+    command: str = Field(..., min_length=1, max_length=4000)
+    headless: Optional[bool] = None
+    strict_verification: Optional[bool] = None
+    auto_run: bool = True
+
+
+class TaskContinueResponse(CamelModel):
+    """Response payload for POST /api/tasks/{task_id}/continue."""
+
+    continuation_task_id: str
+    parent_task_id: str
+    routing_mode: str
+    status: str
+    task: TaskResponse
+
+
+class ExecutionLogItem(CamelModel):
+    """Serialized chronological execution log entry."""
+
+    id: str
+    level: str
+    source: str
+    message: str
+    step_number: Optional[int] = None
+    metadata: Optional[Dict[str, Any]] = None
+    created_at: datetime
+
+
+class TaskLogsResponse(CamelModel):
+    """Paginated chronological execution logs for a task."""
+
+    task_id: str
+    limit: int
+    offset: int
+    total: int
+    has_more: bool
+    logs: List[ExecutionLogItem]

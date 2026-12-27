@@ -1,20 +1,64 @@
-import React from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertCircle,
   AlertTriangle,
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   Clock,
   Database,
   Loader2,
   Play,
+  RefreshCw,
+  RotateCcw,
   ShieldCheck,
   Square,
+  Terminal,
   XCircle,
 } from 'lucide-react';
 import { useOperator } from '../../context/OperatorContext';
+import { ApiError, apiClient } from '../../services/api';
+import type { TaskLogsResponse, TaskRun } from '../../types/zoperator';
 import { StructuredResultsPanel } from '../results/StructuredResultsPanel';
 import { EmptyState } from '../ui/EmptyState';
 import { GlassCard } from '../ui/GlassCard';
 import { StatusBadge } from '../ui/StatusBadge';
+
+function formatAssertionLabel(label: string): string {
+  return label.replace(
+    /\[[^\]]*\]\(\s*((?:https?|file):\/\/[^)\s]+)(?:\s+["'][^"']*["'])?\s*\)/gi,
+    '$1'
+  );
+}
+
+function isStatefulMidPlanUnsupported(task: TaskRun): boolean {
+  const steps = task.plan?.ordered_steps ?? [];
+  if (steps.some((s) => s.action_type.startsWith('excel_'))) {
+    return true;
+  }
+  const promptLow = (task.prompt || '').toLowerCase();
+  const targetLow = (task.targetUrl || '').toLowerCase();
+  if (
+    promptLow.includes('gmail') ||
+    promptLow.includes('send email') ||
+    promptLow.includes('send an email') ||
+    task.structuredResults?.records?.[0]?.type === 'gmail_draft'
+  ) {
+    return true;
+  }
+  if (
+    targetLow.includes('docs.google.com/forms') ||
+    targetLow.includes('forms.gle') ||
+    promptLow.includes('docs.google.com/forms') ||
+    promptLow.includes('forms.gle') ||
+    promptLow.includes('fill out the form') ||
+    promptLow.includes('submit the form') ||
+    task.structuredResults?.records?.[0]?.type === 'form_questions'
+  ) {
+    return true;
+  }
+  return false;
+}
 
 export const ExecutionVerificationView: React.FC = () => {
   const {
@@ -23,13 +67,78 @@ export const ExecutionVerificationView: React.FC = () => {
     activeTask,
     setActiveTaskId,
     setActiveSection,
+    systemHealth,
     runTask,
+    replayTaskStep,
     approveTask,
     cancelTask,
     pushToast,
   } = useOperator();
+  const [replayingStep, setReplayingStep] = useState<number | null>(null);
+  const [stepReplayError, setStepReplayError] = useState<string | null>(null);
+  const [logsOffset, setLogsOffset] = useState(0);
+  const [logsData, setLogsData] = useState<TaskLogsResponse | null>(null);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsError, setLogsError] = useState<string | null>(null);
+
+  const LOGS_PAGE_SIZE = 20;
 
   const isBusy = activeTask ? Boolean(busyTaskIds[activeTask.id]) : false;
+  const isBackendConnected = systemHealth.status === 'connected';
+
+  const loadTaskLogs = useCallback(
+    async (taskId: string, pageOffset: number) => {
+      setLogsLoading(true);
+      setLogsError(null);
+      try {
+        const res = await apiClient.getTaskLogs(taskId, LOGS_PAGE_SIZE, pageOffset);
+        setLogsData(res);
+      } catch (err) {
+        const msg =
+          err instanceof ApiError
+            ? err.detail || err.message
+            : err instanceof Error
+            ? err.message
+            : 'Unable to load execution logs.';
+        setLogsError(msg);
+      } finally {
+        setLogsLoading(false);
+      }
+    },
+    []
+  );
+
+  useEffect(() => {
+    setLogsOffset(0);
+    setLogsData(null);
+    setLogsError(null);
+    if (!activeTask || activeTask.isPreview || !isBackendConnected) {
+      return;
+    }
+    void loadTaskLogs(activeTask.id, 0);
+  }, [activeTask?.id, activeTask?.isPreview, isBackendConnected, loadTaskLogs]);
+  const orderedSteps = activeTask?.plan?.ordered_steps ?? [];
+  const hasStoredPlan = Boolean(activeTask && !activeTask.isPreview && orderedSteps.length > 0);
+  const canReplaySteps =
+    hasStoredPlan &&
+    activeTask !== null &&
+    activeTask.status !== 'running' &&
+    activeTask.status !== 'planning' &&
+    activeTask.status !== 'queued';
+  const blockMidPlanStateful = activeTask ? isStatefulMidPlanUnsupported(activeTask) : false;
+
+  const handleReplayStep = async (taskId: string, stepNumber: number) => {
+    setReplayingStep(stepNumber);
+    setStepReplayError(null);
+    try {
+      const res = await replayTaskStep(taskId, stepNumber);
+      if (!res) {
+        setStepReplayError(`Unable to replay from Step ${stepNumber}.`);
+      }
+    } finally {
+      setReplayingStep(null);
+    }
+  };
 
   return (
     <div className="space-y-6">
@@ -159,7 +268,8 @@ export const ExecutionVerificationView: React.FC = () => {
                             ? 'emerald'
                             : activeTask.status === 'failed'
                             ? 'rose'
-                            : activeTask.status === 'awaiting_approval'
+                            : activeTask.status === 'awaiting_approval' ||
+                              activeTask.status === 'partial_success'
                             ? 'amber'
                             : 'mint'
                         }
@@ -171,6 +281,15 @@ export const ExecutionVerificationView: React.FC = () => {
                         {activeTask.plan.provider}
                         {activeTask.plan.model ? ` · ${activeTask.plan.model}` : ''}
                       </span>
+                    )}
+                    {activeTask.parentTaskId && (
+                      <button
+                        type="button"
+                        onClick={() => setActiveTaskId(activeTask.parentTaskId ?? null)}
+                        className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                      >
+                        Replayed from {activeTask.parentTaskId}
+                      </button>
                     )}
                     {activeTask.isPreview && <StatusBadge label="UI Preview" tone="amber" />}
                   </div>
@@ -207,6 +326,12 @@ export const ExecutionVerificationView: React.FC = () => {
                 </div>
               </div>
 
+              {stepReplayError && (
+                <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                  {stepReplayError}
+                </div>
+              )}
+
               {activeTask.steps.length === 0 ? (
                 <EmptyState
                   compact
@@ -216,49 +341,85 @@ export const ExecutionVerificationView: React.FC = () => {
                 />
               ) : (
                 <div className="space-y-2.5">
-                  {activeTask.steps.map((step) => (
-                    <div
-                      key={step.id}
-                      className={`rounded-xl border p-3.5 ${
-                        step.status === 'awaiting_approval'
-                          ? 'border-amber-400/35 bg-amber-400/[0.06]'
-                          : step.status === 'failed'
-                          ? 'border-rose-500/30 bg-rose-500/[0.05]'
-                          : 'border-white/[0.06] bg-white/[0.02]'
-                      }`}
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2.5">
-                          {step.status === 'completed' ? (
-                            <CheckCircle2 className="h-4 w-4 text-emerald-400" />
-                          ) : step.status === 'running' ? (
-                            <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
-                          ) : step.status === 'failed' ? (
-                            <XCircle className="h-4 w-4 text-rose-400" />
-                          ) : step.status === 'awaiting_approval' ? (
-                            <AlertTriangle className="h-4 w-4 text-amber-300" />
-                          ) : (
-                            <Clock className="h-4 w-4 text-zinc-500" />
-                          )}
-                          <span className="text-xs font-semibold text-zinc-100">
-                            Step {step.index}: {step.action}
-                          </span>
-                        </div>
-                        <span className="font-mono text-[11px] text-zinc-500">
-                          {step.durationMs ? `${step.durationMs}ms` : step.status}
-                        </span>
-                      </div>
+                  {activeTask.steps.map((step) => {
+                    const isInherited = Boolean(
+                      step.note?.includes('[Inherited from parent task]')
+                    );
+                    const stepEligible =
+                      canReplaySteps &&
+                      step.index >= 1 &&
+                      step.index <= orderedSteps.length &&
+                      !(step.index > 1 && blockMidPlanStateful);
+                    const isReplayingThis = isBusy && replayingStep === step.index;
 
-                      {(step.target || step.selector) && (
-                        <div className="mt-2 rounded-lg bg-black/40 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200/90">
-                          {step.target ?? step.selector}
+                    return (
+                      <div
+                        key={step.id}
+                        className={`rounded-xl border p-3.5 ${
+                          step.status === 'awaiting_approval'
+                            ? 'border-amber-400/35 bg-amber-400/[0.06]'
+                            : step.status === 'failed'
+                            ? 'border-rose-500/30 bg-rose-500/[0.05]'
+                            : 'border-white/[0.06] bg-white/[0.02]'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2.5">
+                            {step.status === 'completed' ? (
+                              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+                            ) : step.status === 'running' ? (
+                              <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
+                            ) : step.status === 'failed' ? (
+                              <XCircle className="h-4 w-4 text-rose-400" />
+                            ) : step.status === 'awaiting_approval' ? (
+                              <AlertTriangle className="h-4 w-4 text-amber-300" />
+                            ) : (
+                              <Clock className="h-4 w-4 text-zinc-500" />
+                            )}
+                            <span className="text-xs font-semibold text-zinc-100">
+                              Step {step.index}: {step.action}
+                            </span>
+                            {isInherited && (
+                              <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 font-mono text-[10px] text-emerald-300">
+                                Inherited
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-2">
+                            <span className="font-mono text-[11px] text-zinc-500">
+                              {step.durationMs ? `${step.durationMs}ms` : step.status}
+                            </span>
+                            {stepEligible && (
+                              <button
+                                type="button"
+                                disabled={isBusy || !isBackendConnected}
+                                onClick={() => void handleReplayStep(activeTask.id, step.index)}
+                                title={`Replay from Step ${step.index}`}
+                                aria-label={`Replay Step ${step.index}`}
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/12 px-2 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/22 disabled:cursor-not-allowed disabled:opacity-40"
+                              >
+                                {isReplayingThis ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <RotateCcw className="h-3 w-3" />
+                                )}
+                                Replay Step
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      )}
-                      {step.note && (
-                        <p className="mt-1.5 text-[11px] text-zinc-400">{step.note}</p>
-                      )}
-                    </div>
-                  ))}
+
+                        {(step.target || step.selector) && (
+                          <div className="mt-2 rounded-lg bg-black/40 px-2.5 py-1.5 font-mono text-[11px] text-emerald-200/90">
+                            {step.target ?? step.selector}
+                          </div>
+                        )}
+                        {step.note && (
+                          <p className="mt-1.5 text-[11px] text-zinc-400">{step.note}</p>
+                        )}
+                      </div>
+                    );
+                  })}
                 </div>
               )}
             </GlassCard>
@@ -294,22 +455,26 @@ export const ExecutionVerificationView: React.FC = () => {
                     {activeTask.verifications.map((ver) => (
                       <div
                         key={ver.id}
-                        className="rounded-xl border border-white/[0.06] bg-black/30 p-3.5"
+                        className="rounded-xl border border-white/[0.06] bg-black/30 p-3.5 space-y-2"
                       >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="text-xs font-semibold text-white">{ver.label}</span>
-                          <StatusBadge
-                            label={ver.status.toUpperCase()}
-                            tone={
-                              ver.status === 'passed'
-                                ? 'emerald'
-                                : ver.status === 'failed'
-                                ? 'rose'
-                                : 'neutral'
-                            }
-                          />
+                        <div className="flex items-start justify-between gap-3">
+                          <p className="min-w-0 flex-1 break-words text-xs font-semibold text-white">
+                            {formatAssertionLabel(ver.label)}
+                          </p>
+                          <div className="shrink-0">
+                            <StatusBadge
+                              label={ver.status.toUpperCase()}
+                              tone={
+                                ver.status === 'passed'
+                                  ? 'emerald'
+                                  : ver.status === 'failed'
+                                  ? 'rose'
+                                  : 'neutral'
+                              }
+                            />
+                          </div>
                         </div>
-                        <p className="mt-1.5 text-[11px] leading-relaxed text-zinc-400">
+                        <p className="text-[11px] leading-relaxed text-zinc-400">
                           {ver.detail}
                         </p>
                       </div>
@@ -343,6 +508,154 @@ export const ExecutionVerificationView: React.FC = () => {
               </GlassCard>
             </div>
           </div>
+
+          {/* Chronological Execution Logs */}
+          <GlassCard className="p-5 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/[0.06] pb-3.5">
+              <div className="flex items-center gap-2">
+                <Terminal className="h-4 w-4 text-emerald-400" />
+                <h2 className="font-display text-sm font-semibold text-white">
+                  Execution Logs
+                </h2>
+                {logsData && (
+                  <span className="rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                    {logsData.total} entries
+                  </span>
+                )}
+              </div>
+
+              {!activeTask.isPreview && isBackendConnected && (
+                <button
+                  type="button"
+                  disabled={logsLoading}
+                  onClick={() => void loadTaskLogs(activeTask.id, logsOffset)}
+                  aria-label="Refresh Logs"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/[0.08] hover:text-white disabled:opacity-40"
+                >
+                  <RefreshCw className={`h-3.5 w-3.5 ${logsLoading ? 'animate-spin' : ''}`} />
+                  Refresh
+                </button>
+              )}
+            </div>
+
+            {activeTask.isPreview || !isBackendConnected ? (
+              <EmptyState
+                compact
+                icon={Terminal}
+                title="Execution logs unavailable"
+                description="Connect to the FastAPI backend to inspect persisted chronological execution logs."
+              />
+            ) : logsLoading && !logsData ? (
+              <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-400">
+                <Loader2 className="h-4 w-4 animate-spin text-emerald-400" />
+                Loading execution logs…
+              </div>
+            ) : logsError ? (
+              <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-xs text-rose-200 space-y-2.5">
+                <div className="flex items-center gap-2 font-medium">
+                  <AlertCircle className="h-4 w-4 text-rose-400" />
+                  {logsError}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadTaskLogs(activeTask.id, logsOffset)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/30 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-500/25"
+                >
+                  <RefreshCw className="h-3 w-3" />
+                  Retry
+                </button>
+              </div>
+            ) : !logsData || logsData.logs.length === 0 ? (
+              <EmptyState
+                compact
+                icon={Terminal}
+                title="No execution logs recorded yet"
+                description="Chronological audit logs emitted by the API, orchestrator, and browser engine will appear here."
+              />
+            ) : (
+              <>
+                <div className="space-y-2">
+                  {logsData.logs.map((log) => {
+                    const levelTone =
+                      log.level.toUpperCase() === 'ERROR'
+                        ? 'rose'
+                        : log.level.toUpperCase() === 'WARNING' ||
+                          log.level.toUpperCase() === 'WARN'
+                        ? 'amber'
+                        : 'emerald';
+                    return (
+                      <div
+                        key={log.id}
+                        className="rounded-xl border border-white/[0.06] bg-black/30 px-3.5 py-2.5 text-xs space-y-1.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <StatusBadge label={log.level.toUpperCase()} tone={levelTone} />
+                            <span className="rounded-md border border-white/10 bg-white/[0.03] px-2 py-0.5 font-mono text-[10px] text-zinc-300">
+                              {log.source}
+                            </span>
+                            {log.stepNumber !== null && log.stepNumber !== undefined && (
+                              <span className="rounded-md border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-300">
+                                Step {log.stepNumber}
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono text-[10px] text-zinc-500">
+                            {new Date(log.createdAt).toLocaleString()}
+                          </span>
+                        </div>
+
+                        <p className="text-zinc-200">{log.message}</p>
+
+                        {log.metadata && Object.keys(log.metadata).length > 0 && (
+                          <pre className="overflow-x-auto rounded-lg bg-black/40 px-2.5 py-1.5 font-mono text-[10px] text-zinc-400">
+                            {JSON.stringify(log.metadata)}
+                          </pre>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {logsData.total > 0 && (
+                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-3 text-xs text-zinc-400">
+                    <span>
+                      Showing {logsData.offset + 1}–{logsData.offset + logsData.logs.length} of{' '}
+                      {logsData.total}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={logsLoading || logsData.offset === 0}
+                        onClick={() => {
+                          const next = Math.max(0, logsData.offset - LOGS_PAGE_SIZE);
+                          setLogsOffset(next);
+                          void loadTaskLogs(activeTask.id, next);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.08] disabled:opacity-40"
+                      >
+                        <ChevronLeft className="h-3.5 w-3.5" />
+                        Previous Logs
+                      </button>
+                      <button
+                        type="button"
+                        disabled={logsLoading || !logsData.hasMore}
+                        onClick={() => {
+                          const next = logsData.offset + LOGS_PAGE_SIZE;
+                          setLogsOffset(next);
+                          void loadTaskLogs(activeTask.id, next);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-1 text-xs text-zinc-300 hover:bg-white/[0.08] disabled:opacity-40"
+                      >
+                        Next Logs
+                        <ChevronRight className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+          </GlassCard>
         </div>
       )}
     </div>

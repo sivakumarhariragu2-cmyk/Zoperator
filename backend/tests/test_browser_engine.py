@@ -364,3 +364,143 @@ def test_browser_engine_runs_on_windows_selector_event_loop(local_html_url: str)
         loop.run_until_complete(_run())
     finally:
         loop.close()
+
+
+def _make_mocked_nav_engine(
+    statuses: list[int],
+    body_snippet: str = "service temporarily unavailable",
+):
+    """Build a PlaywrightBrowserEngine with a mocked session/page for HTTP 503 retry tests."""
+    from types import SimpleNamespace
+    from app.services.browser_engine import BrowserSessionHandle
+
+    goto_calls: list[str] = []
+
+    class _FakeLocator:
+        @property
+        def first(self):
+            return self
+
+        async def count(self) -> int:
+            return 1
+
+    class _FakePage:
+        url = "https://www.amazon.in/s?k=test"
+
+        def is_closed(self) -> bool:
+            return False
+
+        async def goto(self, url: str, **_kw):
+            idx = min(len(goto_calls), len(statuses) - 1)
+            goto_calls.append(url)
+            return SimpleNamespace(status=statuses[idx])
+
+        async def evaluate(self, _script: str):
+            return body_snippet
+
+        async def title(self) -> str:
+            return "Amazon.in"
+
+        async def wait_for_load_state(self, *_a, **_kw) -> None:
+            return None
+
+        def locator(self, _sel: str):
+            return _FakeLocator()
+
+    engine = PlaywrightBrowserEngine(headless=True)
+    handle = BrowserSessionHandle(
+        id="sess-mock-503",
+        label="Mock503",
+        engine="playwright",
+        status="active",
+        headless=True,
+        viewport="1280x800",
+        context=SimpleNamespace(),
+        page=_FakePage(),
+    )
+    engine._sessions[handle.id] = handle
+    return engine, handle.id, goto_calls
+
+
+def test_transient_http_503_recovers_on_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    import app.services.browser_engine as be_mod
+
+    sleep_calls: list[float] = []
+
+    async def _fast_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(be_mod.asyncio, "sleep", _fast_sleep)
+    engine, sid, goto_calls = _make_mocked_nav_engine([503, 200])
+
+    step = PlannedStep(
+        step_number=1,
+        action_type="navigate",
+        target_description="https://www.amazon.in/s?k=test",
+        expected_outcome="Search page loads",
+        verification_criteria="Loaded",
+    )
+    res = asyncio.run(engine._execute_step_impl(sid, step, approved=True))
+    assert res.status == "completed"
+    assert len(goto_calls) == 2
+    assert sleep_calls == [1.5]
+    assert any("Recovered from transient HTTP 503" in n for n in res.recovery_notes)
+
+
+def test_persistent_http_503_stops_after_two_retries_and_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.browser_engine as be_mod
+    from app.services.browser_engine import BrowserActionError
+
+    sleep_calls: list[float] = []
+
+    async def _fast_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(be_mod.asyncio, "sleep", _fast_sleep)
+    engine, sid, goto_calls = _make_mocked_nav_engine([503, 503, 503])
+
+    step = PlannedStep(
+        step_number=1,
+        action_type="navigate",
+        target_description="https://www.amazon.in/s?k=test",
+        expected_outcome="Search page loads",
+        verification_criteria="Loaded",
+    )
+    with pytest.raises(BrowserActionError, match="returned HTTP 503"):
+        asyncio.run(engine._execute_step_impl(sid, step, approved=True))
+
+    assert len(goto_calls) == 3  # 1 initial + 2 retries
+    assert sleep_calls == [1.5, 3.0]
+
+
+def test_http_503_with_captcha_skips_retry_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.browser_engine as be_mod
+    from app.services.browser_engine import BrowserActionError
+
+    sleep_calls: list[float] = []
+
+    async def _fast_sleep(delay: float) -> None:
+        sleep_calls.append(delay)
+
+    monkeypatch.setattr(be_mod.asyncio, "sleep", _fast_sleep)
+    engine, sid, goto_calls = _make_mocked_nav_engine(
+        [503, 200],
+        body_snippet="robot check: enter the characters you see below captcha",
+    )
+
+    step = PlannedStep(
+        step_number=1,
+        action_type="navigate",
+        target_description="https://www.amazon.in/s?k=test",
+        expected_outcome="Search page loads",
+        verification_criteria="Loaded",
+    )
+    with pytest.raises(BrowserActionError, match="CAPTCHA / anti-bot challenge detected"):
+        asyncio.run(engine._execute_step_impl(sid, step, approved=True))
+
+    assert len(goto_calls) == 1  # No retries attempted
+    assert sleep_calls == []

@@ -4,7 +4,9 @@ export type NavSection =
   | 'workflows'
   | 'browser-control'
   | 'execution-verification'
-  | 'reports-history';
+  | 'reports-history'
+  | 'document-intelligence'
+  | 'cross-website';
 
 export type ConnectionState = 'connected' | 'connecting' | 'disconnected' | 'error';
 
@@ -15,10 +17,11 @@ export type TaskStatus =
   | 'running'
   | 'paused'
   | 'completed'
+  | 'partial_success'
   | 'failed'
   | 'cancelled';
 
-export type ExecutionMode = 'autonomous' | 'supervised' | 'verify-only';
+export type ExecutionMode = 'autonomous' | 'supervised' | 'verify-only' | 'cross_website';
 
 export interface VerificationCheck {
   id: string;
@@ -77,6 +80,8 @@ export interface TaskRun {
   completedAt?: string;
   durationMs?: number;
   sessionId?: string;
+  workflowId?: string | null;
+  parentTaskId?: string | null;
   targetUrl?: string;
   steps: ExecutionStep[];
   verifications: VerificationCheck[];
@@ -92,20 +97,234 @@ export interface TaskRun {
 export interface WorkflowStepDef {
   id: string;
   title: string;
-  actionType: 'navigate' | 'extract' | 'interact' | 'verify' | 'export';
+  actionType: 'navigate' | 'extract' | 'interact' | 'verify' | 'export' | string;
   instruction: string;
+  target?: string | null;
+  selector?: string | null;
+  value?: string | null;
+  requiresApproval?: boolean;
+}
+
+export interface WorkflowParameterDef {
+  name: string;
+  label: string;
+  defaultValue?: string | null;
+  required?: boolean;
 }
 
 export interface WorkflowTemplate {
   id: string;
   name: string;
   description: string;
-  category: 'Research' | 'Operations' | 'QA & Monitoring' | 'Data Extraction';
-  schedule?: string;
+  category: 'Research' | 'Operations' | 'QA & Monitoring' | 'Data Extraction' | string;
+  schedule?: string | null;
   estimatedDuration: string;
   steps: WorkflowStepDef[];
   promptTemplate: string;
+  executionMode?: 'ai_plan' | 'replay_steps' | string;
+  parameters?: WorkflowParameterDef[];
+  sourceTaskId?: string | null;
+  runCount?: number;
+  lastRunAt?: string | null;
+  createdAt?: string;
+  updatedAt?: string;
   isPreview?: boolean;
+}
+
+export interface WorkflowCreateInput {
+  name: string;
+  description?: string;
+  category?: string;
+  schedule?: string | null;
+  estimatedDuration?: string;
+  promptTemplate: string;
+  steps?: WorkflowStepDef[];
+  executionMode?: 'ai_plan' | 'replay_steps';
+  parameters?: WorkflowParameterDef[];
+  sourceTaskId?: string | null;
+}
+
+export type WorkflowUpdateInput = Partial<WorkflowCreateInput>;
+
+export interface WorkflowRunInput {
+  parameters?: Record<string, string>;
+  mode?: ExecutionMode;
+  headless?: boolean;
+  maxSteps?: number;
+  strictVerification?: boolean;
+  targetUrl?: string | null;
+  autoRun?: boolean;
+}
+
+export interface WorkflowRunResult {
+  workflowId: string;
+  taskId: string;
+  status: TaskStatus;
+  renderedPrompt: string;
+  runCount: number;
+  lastRunAt?: string | null;
+  task: TaskRun;
+}
+
+export interface TaskReplayResult {
+  replayTaskId: string;
+  parentTaskId: string;
+  status: TaskStatus;
+  task: TaskRun;
+}
+
+export interface TaskContinueResult {
+  continuationTaskId: string;
+  parentTaskId: string;
+  routingMode: string;
+  status: TaskStatus;
+  task: TaskRun;
+}
+
+export interface ExecutionLogItem {
+  id: string;
+  level: string;
+  source: string;
+  message: string;
+  stepNumber?: number | null;
+  metadata?: Record<string, unknown> | null;
+  createdAt: string;
+}
+
+export interface TaskLogsResponse {
+  taskId: string;
+  limit: number;
+  offset: number;
+  total: number;
+  hasMore: boolean;
+  logs: ExecutionLogItem[];
+}
+
+export interface CrossWebsiteCompareInput {
+  objective: string;
+  urls: string[];
+  fields?: string[];
+  mode?: ExecutionMode;
+  headless?: boolean;
+  strictVerification?: boolean;
+}
+
+export interface NormalizedComparisonRecord {
+  websiteUrl: string;
+  websiteLabel: string;
+  recordUrl?: string | null;
+  originalValues: Record<string, unknown>;
+  normalizedValues: Record<string, unknown>;
+  isDuplicate: boolean;
+}
+
+export interface CrossWebsiteSiteResult {
+  websiteUrl: string;
+  websiteLabel: string;
+  status: 'completed' | 'not_found' | 'blocked' | 'failed' | 'awaiting_approval';
+  durationMs?: number | null;
+  errorMessage?: string | null;
+  verificationPassed: boolean;
+  verificationDetail: string;
+  records: NormalizedComparisonRecord[];
+}
+
+export interface MissingFieldEntry {
+  websiteUrl: string;
+  websiteLabel: string;
+  field: string;
+}
+
+export interface ConflictingFieldEntry {
+  field: string;
+  valuesBySite: Record<string, string>;
+}
+
+export interface DuplicateRecordEntry {
+  websiteUrl: string;
+  websiteLabel: string;
+  title: string;
+  recordUrl?: string | null;
+  duplicateOfSite: string;
+}
+
+export interface CrossWebsiteComparisonRow {
+  field: string;
+  values: Record<string, unknown>;
+  originals: Record<string, unknown>;
+  hasConflict: boolean;
+}
+
+export interface LowestPriceSummary {
+  websiteLabel: string;
+  websiteUrl: string;
+  price: string;
+  numericPrice: number;
+  validPriceCount: number;
+  isConfirmedCheapestOverall: boolean;
+  label: string;
+}
+
+export interface CrossWebsiteComparisonReport {
+  taskId: string;
+  objective: string;
+  outcome: 'success' | 'partial_success' | 'failed';
+  urls: string[];
+  fields: string[];
+  siteResults: CrossWebsiteSiteResult[];
+  comparisonRows: CrossWebsiteComparisonRow[];
+  missingValues: MissingFieldEntry[];
+  conflictingValues: ConflictingFieldEntry[];
+  duplicates: DuplicateRecordEntry[];
+  lowestPrice?: LowestPriceSummary | null;
+  createdAt: string;
+}
+
+export interface CrossWebsiteCompareResponse {
+  taskId: string;
+  status: string;
+  report: CrossWebsiteComparisonReport;
+  verifications: VerificationCheck[];
+}
+
+export interface SaveTaskAsWorkflowInput {
+  name: string;
+  description?: string;
+  category?: string;
+  schedule?: string | null;
+  estimatedDuration?: string | null;
+  executionMode?: 'ai_plan' | 'replay_steps';
+}
+
+export interface WorkflowRunHistoryItem {
+  taskId: string;
+  status: TaskStatus;
+  prompt: string;
+  mode: ExecutionMode;
+  createdAt: string;
+  startedAt?: string | null;
+  completedAt?: string | null;
+  durationMs?: number | null;
+  errorMessage?: string | null;
+}
+
+export interface WorkflowRunStats {
+  totalRuns: number;
+  successfulRuns: number;
+  failedRuns: number;
+  successRate?: number | null;
+  lastRunAt?: string | null;
+}
+
+export interface WorkflowRunHistoryResponse {
+  workflowId: string;
+  workflowName: string;
+  limit: number;
+  offset: number;
+  total: number;
+  hasMore: boolean;
+  stats: WorkflowRunStats;
+  runs: WorkflowRunHistoryItem[];
 }
 
 export interface BrowserSessionDomSummary {
@@ -161,4 +380,112 @@ export interface GmailStatus {
   scopes: string[];
   tokenExpired: boolean;
   message?: string | null;
+}
+
+export interface DocumentTable {
+  name: string;
+  pageNumber: number;
+  headers: string[];
+  rows: (string | number | boolean | null)[][];
+}
+
+export interface DocumentPage {
+  pageNumber: number;
+  title: string;
+  text: string;
+  headings: string[];
+  tables: DocumentTable[];
+  ocrUsed: boolean;
+}
+
+export interface DocumentContentPayload {
+  pages: DocumentPage[];
+  headings: string[];
+  tables: DocumentTable[];
+  ocrUsed: boolean;
+  ocrProvider?: string | null;
+  warnings: string[];
+}
+
+export interface DocumentOCRStatus {
+  sarvamConfigured: boolean;
+  tesseractAvailable: boolean;
+  primaryProvider: 'sarvam' | 'tesseract' | 'none';
+  tesseractLanguages: string[];
+}
+
+export interface DocumentSummary {
+  id: string;
+  originalFilename: string;
+  fileType: string;
+  mimeType?: string | null;
+  sizeBytes: number;
+  sha256: string;
+  pageCount: number;
+  status: string;
+  errorMessage?: string | null;
+  hasEdits: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+  extracted?: DocumentContentPayload | null;
+  edited?: DocumentContentPayload | null;
+}
+
+export type DocumentAnalysisMode = 'summarize' | 'key_points' | 'explain';
+
+export interface DocumentCitation {
+  pageNumber: number;
+  excerpt: string;
+}
+
+export interface DocumentAnalyzeResponse {
+  documentId: string;
+  mode: DocumentAnalysisMode;
+  summary: string;
+  keyPoints: string[];
+  citations: DocumentCitation[];
+  pagesAnalyzed: number[];
+  totalChunks: number;
+  chunksUsed: number;
+  provider: string;
+  model?: string | null;
+}
+
+export interface DocumentChatResponse {
+  documentId: string;
+  question: string;
+  answer: string;
+  grounded: boolean;
+  insufficientContext: boolean;
+  citations: DocumentCitation[];
+  pagesConsulted: number[];
+  totalChunks: number;
+  chunksUsed: number;
+  provider: string;
+  model?: string | null;
+}
+
+export interface DocumentDiffItem {
+  changeType: 'added' | 'removed' | 'modified';
+  location: string;
+  before?: string | null;
+  after?: string | null;
+}
+
+export interface DocumentCompareResponse {
+  docIdA: string;
+  docIdB: string;
+  filenameA: string;
+  filenameB: string;
+  additionsCount: number;
+  removalsCount: number;
+  modificationsCount: number;
+  diffs: DocumentDiffItem[];
+  aiSummary: string;
+  keyChanges: string[];
+  provider: string;
+  model?: string | null;
 }

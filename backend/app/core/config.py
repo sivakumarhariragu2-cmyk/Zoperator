@@ -1,11 +1,27 @@
 from functools import lru_cache
 from pathlib import Path
+import sys
 from typing import List
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
+
+
+def get_user_documents_dir() -> Path:
+    """Dynamically resolve the current user's Documents directory without hardcoding usernames."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            buf = ctypes.create_unicode_buffer(260)
+            # CSIDL_PERSONAL (0x0005) = current user's Documents folder
+            if ctypes.windll.shell32.SHGetFolderPathW(None, 5, None, 0, buf) == 0 and buf.value:
+                return Path(buf.value).resolve()
+        except Exception:
+            pass
+    return (Path.home() / "Documents").resolve()
 
 
 class Settings(BaseSettings):
@@ -53,7 +69,10 @@ class Settings(BaseSettings):
     browser_viewport_height: int = 900
 
     # Windows Desktop Excel COM Automation
-    excel_allowed_roots: List[str] = [str(BACKEND_DIR / "workspace_excel")]
+    excel_allowed_roots: List[str] = [
+        str(get_user_documents_dir()),
+        str(BACKEND_DIR / "workspace_excel"),
+    ]
     excel_visible: bool = False
     excel_step_timeout_seconds: float = 20.0
 
@@ -63,6 +82,19 @@ class Settings(BaseSettings):
     google_oauth_redirect_uri: str = "http://127.0.0.1:8000/api/integrations/gmail/callback"
     gmail_token_store_path: str = str(BACKEND_DIR / ".gmail_tokens.json")
     gmail_frontend_redirect_url: str = "http://127.0.0.1:5173"
+
+    # Document Intelligence
+    document_storage_dir: str = str(BACKEND_DIR / "workspace_documents")
+    document_max_upload_bytes: int = 25 * 1024 * 1024
+    tesseract_cmd: str = ""
+    tessdata_prefix: str = ""
+    ocr_languages: str = "eng+tam"
+
+    # Sarvam AI Document Intelligence OCR (secret via .env only)
+    sarvam_api_key: str = ""
+    sarvam_doc_ai_base_url: str = "https://api.sarvam.ai/doc-ai/v1"
+    sarvam_poll_interval_seconds: float = 1.5
+    sarvam_timeout_seconds: float = 90.0
 
     @field_validator("cors_origins", "ai_fallback_providers", "excel_allowed_roots", mode="before")
     @classmethod

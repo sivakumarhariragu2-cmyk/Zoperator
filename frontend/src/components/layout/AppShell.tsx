@@ -4,8 +4,10 @@ import {
   Activity,
   ChevronDown,
   FileBarChart2,
+  FileText,
   GitBranch,
   Globe,
+  Layers,
   LayoutDashboard,
   ListChecks,
   Mail,
@@ -36,6 +38,8 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'browser-control', label: 'Browser Control', icon: Globe },
   { id: 'execution-verification', label: 'Execution & Verification', icon: ShieldCheck },
   { id: 'reports-history', label: 'Reports & History', icon: FileBarChart2 },
+  { id: 'document-intelligence', label: 'Document Intelligence', icon: FileText },
+  { id: 'cross-website', label: 'Cross-Website Intelligence', icon: Layers },
 ];
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {

@@ -11,7 +11,6 @@ import {
   buildPreviewSteps,
   buildPreviewVerifications,
   UI_PREVIEW_SESSION,
-  UI_PREVIEW_WORKFLOWS,
 } from '../data/previewData';
 import { ApiError, apiClient } from '../services/api';
 import type {
@@ -21,9 +20,16 @@ import type {
   ExecutionMode,
   GmailStatus,
   NavSection,
+  SaveTaskAsWorkflowInput,
   SystemHealth,
+  TaskContinueResult,
+  TaskReplayResult,
   TaskRun,
+  WorkflowCreateInput,
+  WorkflowRunInput,
+  WorkflowRunResult,
   WorkflowTemplate,
+  WorkflowUpdateInput,
 } from '../types/zoperator';
 
 const SETTINGS_STORAGE_KEY = 'zoperator.settings.v1';
@@ -91,6 +97,9 @@ interface OperatorContextValue {
   startTask: (prompt: string, mode?: ExecutionMode) => Promise<void>;
   planTask: (taskId: string) => Promise<void>;
   runTask: (taskId: string) => Promise<void>;
+  replayTask: (taskId: string) => Promise<TaskReplayResult | null>;
+  replayTaskStep: (taskId: string, stepNumber: number) => Promise<TaskReplayResult | null>;
+  continueTask: (taskId: string, command: string) => Promise<TaskContinueResult | null>;
   approveTask: (taskId: string, approve: boolean, stepNumber?: number) => Promise<void>;
   submitTaskAnswers: (
     taskId: string,
@@ -99,7 +108,21 @@ interface OperatorContextValue {
   cancelTask: (taskId: string) => Promise<void>;
   deleteTask: (taskId: string) => Promise<void>;
   workflows: WorkflowTemplate[];
-  addWorkflow: (wf: Omit<WorkflowTemplate, 'id'>) => void;
+  busyWorkflowIds: Record<string, boolean>;
+  createWorkflow: (input: WorkflowCreateInput) => Promise<WorkflowTemplate | null>;
+  updateWorkflow: (
+    workflowId: string,
+    input: WorkflowUpdateInput
+  ) => Promise<WorkflowTemplate | null>;
+  deleteWorkflow: (workflowId: string) => Promise<boolean>;
+  runWorkflow: (
+    workflowId: string,
+    input?: WorkflowRunInput
+  ) => Promise<WorkflowRunResult | null>;
+  saveTaskAsWorkflow: (
+    taskId: string,
+    input: SaveTaskAsWorkflowInput
+  ) => Promise<WorkflowTemplate | null>;
   sessions: BrowserSession[];
   inspectedDomBySession: Record<string, BrowserSessionDomSummary>;
   startSession: (label?: string) => Promise<BrowserSession | null>;
@@ -150,7 +173,8 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   const [tasks, setTasks] = useState<TaskRun[]>([]);
   const [busyTaskIds, setBusyTaskIds] = useState<Record<string, boolean>>({});
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
-  const [workflows, setWorkflows] = useState<WorkflowTemplate[]>(UI_PREVIEW_WORKFLOWS);
+  const [workflows, setWorkflows] = useState<WorkflowTemplate[]>([]);
+  const [busyWorkflowIds, setBusyWorkflowIds] = useState<Record<string, boolean>>({});
   const [sessions, setSessions] = useState<BrowserSession[]>([UI_PREVIEW_SESSION]);
   const [inspectedDomBySession, setInspectedDomBySession] = useState<
     Record<string, BrowserSessionDomSummary>
@@ -293,7 +317,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       apiClient.listSessions().catch(() => null),
     ]);
     if (remoteTasks !== null) setTasks(remoteTasks);
-    if (remoteWorkflows !== null && remoteWorkflows.length > 0) {
+    if (remoteWorkflows !== null) {
       setWorkflows(remoteWorkflows);
     }
     if (remoteSessions !== null) {
@@ -575,6 +599,15 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
           upsertTask(created);
           setActiveTaskId(created.id);
           setCommandDraft('');
+          if (created.status === 'paused') {
+            pushToast({
+              title: 'Task Selection Required',
+              description:
+                created.errorMessage || 'Please select a previous task to continue.',
+              tone: 'amber',
+            });
+            return;
+          }
           pushToast({
             title: 'Task Queued',
             description: `Run ${created.id} accepted; starting autonomous pipeline…`,
@@ -684,6 +717,153 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     [pushToast, refreshData, setTaskBusy, upsertTask]
   );
 
+  const replayTask = useCallback(
+    async (taskId: string): Promise<TaskReplayResult | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to replay a stored execution plan.',
+          tone: 'amber',
+        });
+        return null;
+      }
+
+      setTaskBusy(taskId, true);
+      try {
+        const res = await apiClient.replayTask(taskId);
+        upsertTask(res.task);
+        setActiveTaskId(res.replayTaskId);
+        pushToast({
+          title:
+            res.status === 'completed'
+              ? 'Plan Replay Completed'
+              : res.status === 'awaiting_approval'
+              ? 'Replay Awaiting Approval'
+              : res.status === 'failed'
+              ? 'Plan Replay Failed'
+              : 'Plan Replay Started',
+          description: `Replay task ${res.replayTaskId} created from ${res.parentTaskId}`,
+          tone:
+            res.status === 'completed'
+              ? 'emerald'
+              : res.status === 'failed'
+              ? 'rose'
+              : 'amber',
+        });
+        return res;
+      } catch (err) {
+        pushToast({
+          title: 'Replay Failed',
+          description: extractErrorMessage(err, 'Unable to replay stored execution plan'),
+          tone: 'rose',
+        });
+        return null;
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, setTaskBusy, systemHealth.status, upsertTask]
+  );
+
+  const replayTaskStep = useCallback(
+    async (taskId: string, stepNumber: number): Promise<TaskReplayResult | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to replay a task from a specific step.',
+          tone: 'amber',
+        });
+        return null;
+      }
+
+      setTaskBusy(taskId, true);
+      try {
+        const res = await apiClient.replayTaskStep(taskId, stepNumber);
+        upsertTask(res.task);
+        setActiveTaskId(res.replayTaskId);
+        pushToast({
+          title:
+            res.status === 'completed'
+              ? `Step ${stepNumber} Replay Completed`
+              : res.status === 'awaiting_approval'
+              ? `Step ${stepNumber} Replay Awaiting Approval`
+              : res.status === 'failed'
+              ? `Step ${stepNumber} Replay Failed`
+              : `Step ${stepNumber} Replay Started`,
+          description: `Replay task ${res.replayTaskId} created from ${res.parentTaskId}`,
+          tone:
+            res.status === 'completed'
+              ? 'emerald'
+              : res.status === 'failed'
+              ? 'rose'
+              : 'amber',
+        });
+        return res;
+      } catch (err) {
+        pushToast({
+          title: 'Step Replay Failed',
+          description: extractErrorMessage(err, `Unable to replay from step ${stepNumber}`),
+          tone: 'rose',
+        });
+        return null;
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, setTaskBusy, systemHealth.status, upsertTask]
+  );
+
+  const continueTask = useCallback(
+    async (taskId: string, command: string): Promise<TaskContinueResult | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'FastAPI Backend Disconnected',
+          description: 'Connect the FastAPI backend to continue a previous task.',
+          tone: 'rose',
+        });
+        return null;
+      }
+
+      setTaskBusy(taskId, true);
+      try {
+        const res = await apiClient.continueTask(taskId, command);
+        upsertTask(res.task);
+        setActiveTaskId(res.continuationTaskId);
+        await refreshData();
+        pushToast({
+          title:
+            res.status === 'completed'
+              ? 'Task Continuation Completed'
+              : res.status === 'partial_success'
+              ? 'Task Continuation Partial Success'
+              : res.status === 'paused'
+              ? 'Continuation Needs Input'
+              : res.status === 'failed'
+              ? 'Task Continuation Failed'
+              : 'Task Continuation Started',
+          description: `Task ${res.continuationTaskId} created from ${res.parentTaskId} (${res.routingMode})`,
+          tone:
+            res.status === 'completed'
+              ? 'emerald'
+              : res.status === 'failed'
+              ? 'rose'
+              : 'amber',
+        });
+        return res;
+      } catch (err) {
+        pushToast({
+          title: 'Task Continuation Failed',
+          description: extractErrorMessage(err, 'Unable to continue previous task'),
+          tone: 'rose',
+        });
+        return null;
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, refreshData, setTaskBusy, systemHealth.status, upsertTask]
+  );
+
   const cancelTask = useCallback(
     async (taskId: string) => {
       const target = tasks.find((t) => t.id === taskId);
@@ -764,20 +944,222 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     [pushToast, refreshData, setTaskBusy, systemHealth.status, tasks]
   );
 
-  const addWorkflow = useCallback(
-    (wf: Omit<WorkflowTemplate, 'id'>) => {
-      const created: WorkflowTemplate = {
-        ...wf,
-        id: `wf-custom-${Date.now()}`,
-      };
-      setWorkflows((prev) => [created, ...prev]);
-      pushToast({
-        title: 'Workflow created',
-        description: `${wf.name} added to library.`,
-        tone: 'emerald',
-      });
+  const setWorkflowBusy = useCallback((workflowId: string, busy: boolean) => {
+    setBusyWorkflowIds((prev) => {
+      if (busy) return { ...prev, [workflowId]: true };
+      const next = { ...prev };
+      delete next[workflowId];
+      return next;
+    });
+  }, []);
+
+  const createWorkflow = useCallback(
+    async (input: WorkflowCreateInput): Promise<WorkflowTemplate | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to save workflows.',
+          tone: 'amber',
+        });
+        return null;
+      }
+      try {
+        const created = await apiClient.createWorkflow(input);
+        setWorkflows((prev) => [created, ...prev]);
+        pushToast({
+          title: 'Workflow saved',
+          description: `${created.name} persisted to library.`,
+          tone: 'emerald',
+        });
+        return created;
+      } catch (err) {
+        pushToast({
+          title: 'Failed to create workflow',
+          description: extractErrorMessage(err, 'Unable to save workflow'),
+          tone: 'rose',
+        });
+        return null;
+      }
     },
-    [pushToast]
+    [pushToast, systemHealth.status]
+  );
+
+  const updateWorkflow = useCallback(
+    async (
+      workflowId: string,
+      input: WorkflowUpdateInput
+    ): Promise<WorkflowTemplate | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to update workflows.',
+          tone: 'amber',
+        });
+        return null;
+      }
+      setWorkflowBusy(workflowId, true);
+      try {
+        const updated = await apiClient.updateWorkflow(workflowId, input);
+        setWorkflows((prev) => prev.map((w) => (w.id === workflowId ? updated : w)));
+        pushToast({
+          title: 'Workflow updated',
+          description: `${updated.name} changes saved.`,
+          tone: 'emerald',
+        });
+        return updated;
+      } catch (err) {
+        pushToast({
+          title: 'Failed to update workflow',
+          description: extractErrorMessage(err, 'Unable to update workflow'),
+          tone: 'rose',
+        });
+        return null;
+      } finally {
+        setWorkflowBusy(workflowId, false);
+      }
+    },
+    [pushToast, setWorkflowBusy, systemHealth.status]
+  );
+
+  const deleteWorkflow = useCallback(
+    async (workflowId: string): Promise<boolean> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to delete workflows.',
+          tone: 'amber',
+        });
+        return false;
+      }
+      setWorkflowBusy(workflowId, true);
+      try {
+        await apiClient.deleteWorkflow(workflowId);
+        setWorkflows((prev) => prev.filter((w) => w.id !== workflowId));
+        pushToast({ title: 'Workflow deleted', tone: 'neutral' });
+        return true;
+      } catch (err) {
+        pushToast({
+          title: 'Failed to delete workflow',
+          description: extractErrorMessage(err, 'Unable to delete workflow'),
+          tone: 'rose',
+        });
+        return false;
+      } finally {
+        setWorkflowBusy(workflowId, false);
+      }
+    },
+    [pushToast, setWorkflowBusy, systemHealth.status]
+  );
+
+  const runWorkflow = useCallback(
+    async (
+      workflowId: string,
+      input: WorkflowRunInput = {}
+    ): Promise<WorkflowRunResult | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to execute workflows.',
+          tone: 'amber',
+        });
+        return null;
+      }
+      setWorkflowBusy(workflowId, true);
+      try {
+        const result = await apiClient.runWorkflow(workflowId, {
+          mode: input.mode ?? executionMode,
+          headless: input.headless ?? settings.headlessBrowser,
+          maxSteps: input.maxSteps ?? settings.maxStepsPerTask,
+          strictVerification: input.strictVerification ?? settings.strictVerification,
+          parameters: input.parameters ?? {},
+          targetUrl: input.targetUrl ?? null,
+          autoRun: input.autoRun ?? true,
+        });
+        upsertTask(result.task);
+        setActiveTaskId(result.taskId);
+        setWorkflows((prev) =>
+          prev.map((w) =>
+            w.id === workflowId
+              ? { ...w, runCount: result.runCount, lastRunAt: result.lastRunAt }
+              : w
+          )
+        );
+        pushToast({
+          title:
+            result.status === 'completed'
+              ? 'Workflow completed'
+              : result.status === 'awaiting_approval'
+              ? 'Approval required'
+              : result.status === 'failed'
+              ? 'Workflow execution failed'
+              : 'Workflow started',
+          description: `Task ${result.taskId} (${result.status})`,
+          tone:
+            result.status === 'completed'
+              ? 'emerald'
+              : result.status === 'failed'
+              ? 'rose'
+              : 'amber',
+        });
+        return result;
+      } catch (err) {
+        pushToast({
+          title: 'Workflow execution failed',
+          description: extractErrorMessage(err, 'Unable to run workflow'),
+          tone: 'rose',
+        });
+        return null;
+      } finally {
+        setWorkflowBusy(workflowId, false);
+      }
+    },
+    [
+      executionMode,
+      pushToast,
+      setWorkflowBusy,
+      settings.headlessBrowser,
+      settings.maxStepsPerTask,
+      settings.strictVerification,
+      systemHealth.status,
+      upsertTask,
+    ]
+  );
+
+  const saveTaskAsWorkflow = useCallback(
+    async (
+      taskId: string,
+      input: SaveTaskAsWorkflowInput
+    ): Promise<WorkflowTemplate | null> => {
+      if (systemHealth.status !== 'connected') {
+        pushToast({
+          title: 'Backend Offline',
+          description: 'Connect FastAPI to save tasks as workflows.',
+          tone: 'amber',
+        });
+        return null;
+      }
+      setTaskBusy(taskId, true);
+      try {
+        const created = await apiClient.saveTaskAsWorkflow(taskId, input);
+        setWorkflows((prev) => [created, ...prev]);
+        pushToast({
+          title: 'Saved as workflow',
+          description: `${created.name} is now available in Workflows.`,
+          tone: 'emerald',
+        });
+        return created;
+      } catch (err) {
+        pushToast({
+          title: 'Failed to save workflow',
+          description: extractErrorMessage(err, 'Unable to save task as workflow'),
+          tone: 'rose',
+        });
+        return null;
+      } finally {
+        setTaskBusy(taskId, false);
+      }
+    },
+    [pushToast, setTaskBusy, systemHealth.status]
   );
 
   const startSession = useCallback(
@@ -969,12 +1351,20 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       startTask,
       planTask,
       runTask,
+      replayTask,
+      replayTaskStep,
+      continueTask,
       approveTask,
       submitTaskAnswers,
       cancelTask,
       deleteTask,
       workflows,
-      addWorkflow,
+      busyWorkflowIds,
+      createWorkflow,
+      updateWorkflow,
+      deleteWorkflow,
+      runWorkflow,
+      saveTaskAsWorkflow,
       sessions,
       inspectedDomBySession,
       startSession,
@@ -1011,12 +1401,20 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       startTask,
       planTask,
       runTask,
+      replayTask,
+      replayTaskStep,
+      continueTask,
       approveTask,
       submitTaskAnswers,
       cancelTask,
       deleteTask,
       workflows,
-      addWorkflow,
+      busyWorkflowIds,
+      createWorkflow,
+      updateWorkflow,
+      deleteWorkflow,
+      runWorkflow,
+      saveTaskAsWorkflow,
       sessions,
       inspectedDomBySession,
       startSession,

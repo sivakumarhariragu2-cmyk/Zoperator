@@ -1,10 +1,30 @@
 import type {
   BrowserSession,
+  CrossWebsiteCompareInput,
+  CrossWebsiteCompareResponse,
+  DocumentAnalysisMode,
+  DocumentAnalyzeResponse,
+  DocumentChatResponse,
+  DocumentCompareResponse,
+  DocumentDetail,
+  DocumentOCRStatus,
+  DocumentPage,
+  DocumentSummary,
+  DocumentTable,
   ExecutionMode,
   GmailStatus,
+  SaveTaskAsWorkflowInput,
   SystemHealth,
+  TaskContinueResult,
+  TaskLogsResponse,
+  TaskReplayResult,
   TaskRun,
+  WorkflowCreateInput,
+  WorkflowRunHistoryResponse,
+  WorkflowRunInput,
+  WorkflowRunResult,
   WorkflowTemplate,
+  WorkflowUpdateInput,
 } from '../types/zoperator';
 
 export interface CreateTaskPayload {
@@ -92,6 +112,15 @@ export class ZOperatorApiClient {
         return undefined as T;
       }
       return JSON.parse(text) as T;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new ApiError(
+          `Request timed out after ${Math.round(timeoutMs / 1000)}s`,
+          408,
+          `Backend did not finish ${options.method ?? 'GET'} ${path} within ${Math.round(timeoutMs / 1000)}s.`
+        );
+      }
+      throw err;
     } finally {
       window.clearTimeout(timer);
     }
@@ -133,6 +162,37 @@ export class ZOperatorApiClient {
     return this.request<TaskRun>(`/api/tasks/${encodeURIComponent(taskId)}`);
   }
 
+  public async getTaskLogs(
+    taskId: string,
+    limit = 50,
+    offset = 0
+  ): Promise<TaskLogsResponse> {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    return this.request<TaskLogsResponse>(
+      `/api/tasks/${encodeURIComponent(taskId)}/logs?${params.toString()}`
+    );
+  }
+
+  public async compareCrossWebsite(
+    payload: CrossWebsiteCompareInput
+  ): Promise<CrossWebsiteCompareResponse> {
+    return this.request<CrossWebsiteCompareResponse>(
+      '/api/cross-website/compare',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      120000
+    );
+  }
+
+  public async listCrossWebsiteTasks(): Promise<CrossWebsiteCompareResponse[]> {
+    return this.request<CrossWebsiteCompareResponse[]>('/api/cross-website/tasks');
+  }
+
   public async createTask(payload: CreateTaskPayload): Promise<TaskRun> {
     return this.request<TaskRun>(
       '/api/tasks',
@@ -156,7 +216,40 @@ export class ZOperatorApiClient {
     return this.request<TaskRun>(
       `/api/tasks/${encodeURIComponent(taskId)}/run`,
       { method: 'POST' },
-      60000
+      120000
+    );
+  }
+
+  public async replayTask(taskId: string): Promise<TaskReplayResult> {
+    return this.request<TaskReplayResult>(
+      `/api/tasks/${encodeURIComponent(taskId)}/replay`,
+      { method: 'POST' },
+      90000
+    );
+  }
+
+  public async replayTaskStep(
+    taskId: string,
+    stepNumber: number
+  ): Promise<TaskReplayResult> {
+    return this.request<TaskReplayResult>(
+      `/api/tasks/${encodeURIComponent(taskId)}/steps/${stepNumber}/replay`,
+      { method: 'POST' },
+      90000
+    );
+  }
+
+  public async continueTask(
+    taskId: string,
+    command: string
+  ): Promise<TaskContinueResult> {
+    return this.request<TaskContinueResult>(
+      `/api/tasks/${encodeURIComponent(taskId)}/continue`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ command, auto_run: true }),
+      },
+      120000
     );
   }
 
@@ -201,8 +294,72 @@ export class ZOperatorApiClient {
     });
   }
 
+  public async saveTaskAsWorkflow(
+    taskId: string,
+    payload: SaveTaskAsWorkflowInput
+  ): Promise<WorkflowTemplate> {
+    return this.request<WorkflowTemplate>(
+      `/api/tasks/${encodeURIComponent(taskId)}/save-workflow`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
   public async listWorkflows(): Promise<WorkflowTemplate[]> {
     return this.request<WorkflowTemplate[]>('/api/workflows');
+  }
+
+  public async createWorkflow(payload: WorkflowCreateInput): Promise<WorkflowTemplate> {
+    return this.request<WorkflowTemplate>('/api/workflows', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async updateWorkflow(
+    workflowId: string,
+    payload: WorkflowUpdateInput
+  ): Promise<WorkflowTemplate> {
+    return this.request<WorkflowTemplate>(`/api/workflows/${encodeURIComponent(workflowId)}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async deleteWorkflow(workflowId: string): Promise<void> {
+    await this.request<void>(`/api/workflows/${encodeURIComponent(workflowId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async runWorkflow(
+    workflowId: string,
+    payload: WorkflowRunInput = {}
+  ): Promise<WorkflowRunResult> {
+    return this.request<WorkflowRunResult>(
+      `/api/workflows/${encodeURIComponent(workflowId)}/run`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      90000
+    );
+  }
+
+  public async getWorkflowRuns(
+    workflowId: string,
+    limit = 10,
+    offset = 0
+  ): Promise<WorkflowRunHistoryResponse> {
+    const params = new URLSearchParams({
+      limit: String(limit),
+      offset: String(offset),
+    });
+    return this.request<WorkflowRunHistoryResponse>(
+      `/api/workflows/${encodeURIComponent(workflowId)}/runs?${params.toString()}`
+    );
   }
 
   public async listSessions(): Promise<BrowserSession[]> {
@@ -304,6 +461,152 @@ export class ZOperatorApiClient {
       tokenExpired: Boolean(raw.tokenExpired ?? raw.token_expired),
       message: raw.message ?? null,
     };
+  }
+
+  // Document Intelligence APIs
+  public async getDocumentOcrStatus(): Promise<DocumentOCRStatus> {
+    return this.request<DocumentOCRStatus>('/api/documents/ocr-status');
+  }
+
+  public async uploadDocument(
+    file: File,
+    ocrLang?: string,
+    contentType?: 'mixed' | 'handwritten' | 'printed'
+  ): Promise<DocumentDetail> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 95000);
+    const formData = new FormData();
+    formData.append('file', file);
+    const params = new URLSearchParams();
+    if (ocrLang) params.set('ocr_lang', ocrLang);
+    if (contentType) params.set('content_type', contentType);
+    const qs = params.toString();
+    const query = qs ? `?${qs}` : '';
+
+    try {
+      // Do NOT set Content-Type manually so browser injects multipart/form-data boundary
+      const response = await fetch(`${this.baseUrl}/api/documents/upload${query}`, {
+        method: 'POST',
+        body: formData,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        let detail = response.statusText;
+        try {
+          const body = (await response.json()) as { detail?: string };
+          if (body?.detail) detail = body.detail;
+        } catch {
+          // ignore non-json error body
+        }
+        throw new ApiError(`Upload failed (${response.status})`, response.status, detail);
+      }
+      return (await response.json()) as DocumentDetail;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  public async listDocuments(): Promise<DocumentSummary[]> {
+    return this.request<DocumentSummary[]>('/api/documents');
+  }
+
+  public async getDocument(docId: string): Promise<DocumentDetail> {
+    return this.request<DocumentDetail>(`/api/documents/${encodeURIComponent(docId)}`);
+  }
+
+  public async editDocument(
+    docId: string,
+    payload: { pages?: DocumentPage[]; tables?: DocumentTable[] }
+  ): Promise<DocumentDetail> {
+    return this.request<DocumentDetail>(`/api/documents/${encodeURIComponent(docId)}/edit`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  public async exportDocument(
+    docId: string,
+    format: 'txt' | 'csv' | 'xlsx' | 'json'
+  ): Promise<{ blob: Blob; filename: string }> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 20000);
+    try {
+      const response = await fetch(
+        `${this.baseUrl}/api/documents/${encodeURIComponent(docId)}/export?format=${encodeURIComponent(format)}`,
+        { signal: controller.signal }
+      );
+      if (!response.ok) {
+        let detail = response.statusText;
+        try {
+          const body = (await response.json()) as { detail?: string };
+          if (body?.detail) detail = body.detail;
+        } catch {
+          // ignore
+        }
+        throw new ApiError(`Export failed (${response.status})`, response.status, detail);
+      }
+      const disp = response.headers.get('content-disposition') ?? '';
+      const match = /filename="?([^";]+)"?/i.exec(disp);
+      const filename = match?.[1] ?? `document_edited.${format}`;
+      const blob = await response.blob();
+      return { blob, filename };
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  public async deleteDocument(docId: string): Promise<void> {
+    await this.request<void>(`/api/documents/${encodeURIComponent(docId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  public async analyzeDocument(
+    docId: string,
+    payload: { mode: DocumentAnalysisMode; use_edited?: boolean; page_numbers?: number[] }
+  ): Promise<DocumentAnalyzeResponse> {
+    return this.request<DocumentAnalyzeResponse>(
+      `/api/documents/${encodeURIComponent(docId)}/analyze`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      60000
+    );
+  }
+
+  public async chatWithDocument(
+    docId: string,
+    payload: {
+      question: string;
+      use_edited?: boolean;
+      page_numbers?: number[];
+      history?: Array<{ role: 'user' | 'assistant'; content: string }>;
+    }
+  ): Promise<DocumentChatResponse> {
+    return this.request<DocumentChatResponse>(
+      `/api/documents/${encodeURIComponent(docId)}/chat`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      60000
+    );
+  }
+
+  public async compareDocuments(payload: {
+    doc_id_a: string;
+    doc_id_b: string;
+    use_edited?: boolean;
+  }): Promise<DocumentCompareResponse> {
+    return this.request<DocumentCompareResponse>(
+      '/api/documents/compare',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      60000
+    );
   }
 
   public connectTaskStream(

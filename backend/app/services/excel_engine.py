@@ -18,6 +18,7 @@ import uuid
 from fastapi import status
 import openpyxl
 
+from app.core.config import get_user_documents_dir
 from app.core.exceptions import AppError
 
 logger = logging.getLogger("zoperator.excel")
@@ -280,6 +281,9 @@ class ExcelAutomationEngine:
         if ".." in candidate.parts:
             raise ExcelSecurityError("Parent directory traversal ('..') is not permitted.")
 
+        if candidate.is_symlink():
+            raise ExcelSecurityError("Symlink workbook targets are not permitted.")
+
         resolved = candidate.resolve()
         if not any(resolved.is_relative_to(root) for root in self._allowed_roots):
             raise ExcelSecurityError(
@@ -539,7 +543,11 @@ class ExcelAutomationEngine:
         """Save the workbook to an allowed path (or in-place if already bound)."""
         session = self._get_session(session_id)
         if file_path is not None:
-            target_path = self.validate_path(file_path, must_exist=False)
+            raw_p = Path(str(file_path).strip())
+            if not raw_p.is_absolute():
+                target_path = self.resolve_export_path(file_path, must_exist=False)
+            else:
+                target_path = self.validate_path(file_path, must_exist=False)
         elif session.file_path is not None:
             target_path = self.validate_path(session.file_path, must_exist=False)
         else:
@@ -576,6 +584,20 @@ class ExcelAutomationEngine:
         if not saved.is_file() or saved.stat().st_size == 0:
             logger.error("Saved workbook missing or empty on disk: '%s'", saved)
             raise ExcelEngineError(f"Saved workbook missing or empty on disk: '{saved}'")
+        if saved.suffix.lower() in {".xlsx", ".xlsm"}:
+            try:
+                wb_check = openpyxl.load_workbook(filename=str(saved), read_only=True)
+                try:
+                    if not wb_check.sheetnames:
+                        raise ExcelEngineError(f"Saved workbook '{saved}' contains no worksheets.")
+                finally:
+                    wb_check.close()
+            except ExcelEngineError:
+                raise
+            except Exception as exc:
+                raise ExcelEngineError(
+                    f"Saved workbook '{saved}' failed readability check: {exc}"
+                ) from exc
         logger.info("Saved Excel workbook session %s -> %s", session_id, saved)
         return saved
 
@@ -769,10 +791,32 @@ class ExcelAutomationEngine:
 
         return self._get_worker().submit(_op, timeout_seconds=self._timeout)
 
-    def resolve_workbook_path(self, raw_path: str | Path, *, must_exist: bool = False) -> Path:
+    def get_default_export_dir(self) -> Path:
         """
-        Resolve relative filenames into the primary allowed root, then run strict
-        `validate_path` checks (rejects `..`, UNC paths, outside dirs, bad extensions).
+        Return the default export directory inside `allowed_roots`.
+        Prefers the current user's Documents folder when authorized; otherwise uses `allowed_roots[0]`.
+        """
+        docs_dir = get_user_documents_dir()
+        for root in self._allowed_roots:
+            if docs_dir == root or docs_dir.is_relative_to(root):
+                docs_dir.mkdir(parents=True, exist_ok=True)
+                return docs_dir
+        self._allowed_roots[0].mkdir(parents=True, exist_ok=True)
+        return self._allowed_roots[0]
+
+    def resolve_export_path(
+        self,
+        raw_path: str | Path,
+        *,
+        default_ext: str = ".xlsx",
+        allowed_extensions: Optional[Sequence[str]] = None,
+        must_exist: bool = False,
+    ) -> Path:
+        """
+        Centralized secure export-path resolver:
+        - Resolves bare/relative filenames into the default Documents (or primary allowed) folder
+        - Rejects UNC paths, `..` traversal, symlinks, and unauthorized destinations
+        - Validates extension and creates destination directory if needed
         """
         raw_str = str(raw_path or "").strip()
         if not raw_str:
@@ -782,9 +826,45 @@ class ExcelAutomationEngine:
         p = Path(raw_str)
         if ".." in p.parts:
             raise ExcelSecurityError("Parent directory traversal ('..') is not permitted.")
+        if p.is_symlink():
+            raise ExcelSecurityError("Symlink workbook targets are not permitted.")
+
+        exts = (
+            frozenset(e.lower() for e in allowed_extensions)
+            if allowed_extensions is not None
+            else ALLOWED_EXCEL_EXTENSIONS
+        )
+        if not p.suffix and default_ext:
+            norm_ext = default_ext if default_ext.startswith(".") else f".{default_ext}"
+            p = Path(f"{raw_str}{norm_ext}")
+
         if not p.is_absolute():
-            p = self._allowed_roots[0] / p
-        return self.validate_path(p, must_exist=must_exist)
+            p = self.get_default_export_dir() / p
+
+        resolved = p.resolve()
+        if not any(resolved.is_relative_to(root) for root in self._allowed_roots):
+            raise ExcelSecurityError(
+                f"Access denied: '{resolved}' is outside allowed Excel directories."
+            )
+        if resolved.suffix.lower() not in exts:
+            raise ExcelSecurityError(
+                f"Unsupported file extension '{resolved.suffix}'. Allowed: {sorted(exts)}"
+            )
+        if must_exist and not resolved.is_file():
+            raise ExcelEngineError(
+                f"Workbook file not found: '{resolved}'",
+                status_code=status.HTTP_404_NOT_FOUND,
+            )
+        if not must_exist:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+        return resolved
+
+    def resolve_workbook_path(self, raw_path: str | Path, *, must_exist: bool = False) -> Path:
+        """
+        Resolve relative filenames into the primary export root, then run strict
+        validation checks (rejects `..`, UNC paths, symlinks, outside dirs, bad extensions).
+        """
+        return self.resolve_export_path(raw_path, must_exist=must_exist)
 
     def format_cells(
         self,

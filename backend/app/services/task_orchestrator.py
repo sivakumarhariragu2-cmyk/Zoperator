@@ -15,10 +15,16 @@ from app.core.exceptions import AppError
 from app.models.browser_session import BrowserSession
 from app.models.execution_log import ExecutionLog
 from app.models.task import Task, TaskExecutionStep
+from app.schemas.common import CamelModel
+from app.schemas.cross_website import (
+    CrossWebsiteComparisonReport,
+    CrossWebsiteSiteResult,
+)
 from app.schemas.extraction import StructuredExtractionResult
 from app.schemas.plan import PlannedStep, TaskExecutionPlan
 from app.services.ai_router import AIProviderError, AIProviderRouter
 from app.services.browser_engine import (
+    BrowserActionError,
     BrowserEngineError,
     BrowserSessionNotFoundError,
     PlaywrightBrowserEngine,
@@ -147,6 +153,49 @@ def _extract_urls(text: str) -> List[str]:
 def _is_placeholder_url(url: str) -> bool:
     low = (url or "").strip().lower()
     return any(pat in low for pat in _PLACEHOLDER_URL_PATTERNS)
+
+
+ALLOWED_CROSS_WEBSITE_ACTIONS = frozenset(
+    {"navigate", "click", "type", "select", "scroll", "wait", "extract", "verify", "assert"}
+)
+
+
+def sanitize_cross_website_plan(
+    plan: TaskExecutionPlan, objective: str
+) -> tuple[TaskExecutionPlan, List[str]]:
+    """Strip Excel, Gmail, and non-comparison actions from a Cross-Website plan."""
+    disallowed = [
+        s.action_type
+        for s in plan.ordered_steps
+        if s.action_type not in ALLOWED_CROSS_WEBSITE_ACTIONS or _is_excel_step(s)
+    ]
+    raw_allowed = [
+        s
+        for s in plan.ordered_steps
+        if s.action_type in ALLOWED_CROSS_WEBSITE_ACTIONS and not _is_excel_step(s)
+    ]
+    sanitized_steps = [
+        s.model_copy(update={"step_number": idx})
+        for idx, s in enumerate(raw_allowed, 1)
+    ]
+    if not sanitized_steps:
+        sanitized_steps = [
+            PlannedStep(
+                step_number=1,
+                action_type="extract",
+                target_description="body",
+                expected_outcome=objective,
+                verification_criteria="Extracted comparison data",
+            )
+        ]
+    sanitized_plan = TaskExecutionPlan(
+        task_objective=plan.task_objective,
+        ordered_steps=sanitized_steps,
+        verification_criteria=plan.verification_criteria,
+        provider=plan.provider,
+        model=plan.model,
+    )
+    return sanitized_plan, disallowed
 
 
 def _is_excel_step(step: PlannedStep) -> bool:
@@ -448,6 +497,40 @@ class TaskOrchestrator:
         if task.status == "cancelled":
             return task
 
+        if start_from_step == 1:
+            from app.services.cross_website import (
+                detect_cross_website_intent,
+                validate_cross_website_urls,
+            )
+
+            cw_match = detect_cross_website_intent(
+                task.prompt or "",
+                mode=task.mode,
+                structured_results=task.structured_results_json,
+            )
+            if cw_match is not None:
+                cw_objective, cw_raw_urls = cw_match
+                try:
+                    cw_urls = validate_cross_website_urls(cw_raw_urls)
+                except ValueError:
+                    cw_urls = []
+                if len(cw_urls) >= 2:
+                    task.mode = "cross_website"
+                    preplanned = (
+                        TaskExecutionPlan.model_validate(task.plan_json)
+                        if task.plan_json
+                        else None
+                    )
+                    await self.run_cross_website_task(
+                        db=db,
+                        task=task,
+                        objective=cw_objective,
+                        urls=cw_urls,
+                        preplanned_plan=preplanned,
+                    )
+                    db.refresh(task)
+                    return task
+
         if task.plan_json is None:
             task = await self.plan_task(db, task)
             if task.status in ("failed", "cancelled") or task.plan_json is None:
@@ -478,6 +561,7 @@ class TaskOrchestrator:
         needs_browser = any(not _is_excel_step(s) for s in steps_to_run)
 
         session_id = task.session_id
+        created_new_session = False
         if needs_browser:
             if session_id:
                 try:
@@ -486,6 +570,7 @@ class TaskOrchestrator:
                     session_id = None
 
             if not session_id:
+                created_new_session = True
                 try:
                     handle = await self.browser_engine.create_session(
                         headless=task.headless,
@@ -523,6 +608,56 @@ class TaskOrchestrator:
             session_id = None
 
         started_perf = time.perf_counter()
+        if (
+            start_from_step > 1
+            and created_new_session
+            and session_id is not None
+            and steps_to_run
+            and steps_to_run[0].action_type != "navigate"
+            and not _is_excel_step(steps_to_run[0])
+            and not _is_form_task(task.prompt, task.target_url)
+        ):
+            restore_url = task.target_url
+            if not restore_url:
+                for prev_step in reversed(plan.ordered_steps):
+                    if (
+                        prev_step.step_number < start_from_step
+                        and prev_step.action_type == "navigate"
+                        and prev_step.target_description.strip().startswith(
+                            ("http://", "https://", "file://")
+                        )
+                    ):
+                        restore_url = prev_step.target_description.strip()
+                        break
+            if restore_url:
+                try:
+                    await self.browser_engine.navigate_session(session_id, restore_url)
+                    self._add_log(
+                        db,
+                        task.id,
+                        "INFO",
+                        "step_replay",
+                        f"Restored browser URL '{restore_url}' before replaying from step {start_from_step}.",
+                        {"start_from_step": start_from_step, "restore_url": restore_url},
+                    )
+                    db.commit()
+                except BrowserEngineError as exc:
+                    elapsed = int((time.perf_counter() - started_perf) * 1000)
+                    msg = f"Failed to restore browser URL '{restore_url}' for step {start_from_step}: {exc.message}"
+                    task.status = "failed"
+                    task.completed_at = datetime.now(timezone.utc)
+                    task.duration_ms = (task.duration_ms or 0) + elapsed
+                    task.error_message = msg
+                    task.verifications_json = self._build_verifications(
+                        plan, task.steps, passed=False, failure_reason=msg
+                    )
+                    self._add_log(db, task.id, "ERROR", "step_replay", msg)
+                    await self._cleanup_session(db, session_id)
+                    self._cleanup_excel_session(task.id)
+                    db.commit()
+                    db.refresh(task)
+                    return task
+
         if _is_form_task(task.prompt, task.target_url) and session_id is not None:
             if start_from_step == 1:
                 return await self._run_google_form_pipeline(
@@ -562,6 +697,19 @@ class TaskOrchestrator:
                 db.commit()
 
             if _is_excel_step(planned_step):
+                if (task.prompt or "").startswith("[Cross-Website]"):
+                    msg = f"Disallowed Excel action '{planned_step.action_type}' rejected in Cross-Website mode."
+                    if db_step is not None:
+                        db_step.status = "failed"
+                        db_step.note = msg
+                    task.status = "failed"
+                    task.completed_at = datetime.now(timezone.utc)
+                    task.error_message = msg
+                    self._add_log(db, task.id, "ERROR", "cross_website", msg)
+                    await self._cleanup_session(db, session_id)
+                    db.commit()
+                    db.refresh(task)
+                    return task
                 approval_reason = self._requires_excel_approval(task.id, planned_step)
                 if approval_reason and planned_step.step_number not in approved:
                     elapsed = int((time.perf_counter() - started_perf) * 1000)
@@ -2229,7 +2377,9 @@ class TaskOrchestrator:
         missing_titles = sum(
             1
             for r in unique_records
-            if not str(r.get("title") or r.get("headline") or "").strip()
+            if not str(
+                r.get("title") or r.get("headline") or r.get("article_title") or ""
+            ).strip()
         )
         if missing_titles > 0:
             return (
@@ -2238,8 +2388,22 @@ class TaskOrchestrator:
             )
 
         low_prompt = prompt.lower()
-        wants_youtube_urls = "youtube" in low_prompt and "url" in low_prompt
-        wants_urls = wants_youtube_urls or "url" in low_prompt or "url" in step.target_description.lower()
+        step_criteria_low = (
+            f"{step.target_description} {step.expected_outcome} {step.verification_criteria}"
+        ).lower()
+        explicit_url_extraction = bool(
+            re.search(
+                r"\b(?:extract|get|find|list|capture|return|save|collect|include|with)\b[^.\n]{0,50}\b(?:urls?|links?|websites?)\b",
+                low_prompt,
+            )
+        )
+        wants_youtube_urls = "youtube" in low_prompt and explicit_url_extraction
+        wants_urls = (
+            wants_youtube_urls
+            or "url" in step_criteria_low
+            or "link" in step_criteria_low
+            or explicit_url_extraction
+        )
         if wants_urls:
             for r in unique_records:
                 url_val = str(r.get("url") or "").strip()
@@ -2527,3 +2691,475 @@ class TaskOrchestrator:
                 }
             )
         return results
+
+    async def run_cross_website_task(
+        self,
+        db: Session,
+        task: Task,
+        *,
+        objective: str,
+        urls: List[str],
+        requested_fields: Optional[List[str]] = None,
+        preplanned_plan: Optional[TaskExecutionPlan] = None,
+    ) -> CrossWebsiteComparisonReport:
+        """
+        Execute a Cross-Website Intelligence task:
+        1. Generate an extraction plan via the existing AI Planner.
+        2. Visit each website independently in an isolated Playwright session.
+        3. Normalize fields, detect duplicates/missing/conflicting values, and verify.
+        """
+        from app.services.cross_website import (
+            build_comparison_report,
+            build_cross_website_search_query,
+            extract_product_keywords,
+            filter_relevant_cross_website_records,
+            normalize_record_fields,
+            site_label_from_url,
+        )
+
+        started_perf = time.perf_counter()
+        task.status = "planning"
+        task.started_at = datetime.now(timezone.utc)
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "cross_website",
+            f"Starting Cross-Website Intelligence across {len(urls)} websites.",
+            {"urls": urls, "objective": objective},
+        )
+        db.commit()
+
+        # 1. Generate plan (reuse preplanned_plan on replay, or deterministic plan for dedicated engine)
+        if preplanned_plan is not None:
+            plan = preplanned_plan
+        elif hasattr(self.browser_engine, "cross_website_search_and_extract"):
+            plan = TaskExecutionPlan(
+                task_objective=objective,
+                ordered_steps=[
+                    PlannedStep(
+                        step_number=idx,
+                        action_type="navigate" if idx == 1 else "extract",
+                        target_description=u if idx == 1 else "product_page",
+                        expected_outcome=f"Search and extract {objective} on {site_label_from_url(u)}",
+                        verification_criteria=f"Extracted or reported status for {site_label_from_url(u)}",
+                    )
+                    for idx, u in enumerate(urls, 1)
+                ],
+                verification_criteria=[
+                    f"Independently process all {len(urls)} websites without Bing/Google"
+                ],
+                provider="deterministic",
+            )
+        else:
+            try:
+                plan = await self.ai_router.generate_plan(
+                    f"{objective} (Compare across websites: {', '.join(urls)})"
+                )
+            except AIProviderError as exc:
+                msg = f"AI planning failed: {exc}"
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.duration_ms = int((time.perf_counter() - started_perf) * 1000)
+                task.error_message = msg
+                self._add_log(db, task.id, "ERROR", "ai_planner", msg)
+                db.commit()
+                db.refresh(task)
+                return build_comparison_report(
+                    task_id=task.id,
+                    objective=objective,
+                    urls=urls,
+                    site_results=[],
+                    requested_fields=requested_fields,
+                )
+
+        # Reject/filter unrelated Excel, Gmail, or form-fill actions from Cross-Website plans
+        plan, disallowed_names = sanitize_cross_website_plan(plan, objective)
+        if disallowed_names:
+            self._add_log(
+                db,
+                task.id,
+                "WARNING",
+                "cross_website",
+                f"Rejected unrelated non-comparison actions from AI plan: {', '.join(disallowed_names)}",
+                {"rejected_actions": disallowed_names},
+            )
+
+        task.plan_json = plan.model_dump(mode="json")
+        task.status = "running"
+        db.commit()
+
+        # Determine safe extraction target from allowed extract steps only
+        extract_target = "body"
+        extract_instruction = objective
+        for p_step in plan.ordered_steps:
+            if p_step.action_type == "extract" and p_step.target_description.strip():
+                extract_target = p_step.target_description.strip()
+                extract_instruction = p_step.expected_outcome or objective
+                break
+
+        site_results: List[CrossWebsiteSiteResult] = []
+        verifications: List[Dict[str, Any]] = []
+        all_normalized_records = []
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        search_query = build_cross_website_search_query(objective, urls=urls)
+        product_keywords = extract_product_keywords(objective, urls=urls)
+
+        # 2. Visit each website independently with failure isolation
+        for idx, site_url in enumerate(urls, 1):
+            label = site_label_from_url(site_url)
+            step_row = TaskExecutionStep(
+                task_id=task.id,
+                step_index=idx,
+                action="cross_website_extract",
+                target=site_url,
+                status="running",
+            )
+            db.add(step_row)
+            db.commit()
+
+            site_perf = time.perf_counter()
+            site_session_id: Optional[str] = None
+            try:
+                handle = await self.browser_engine.create_session(
+                    headless=task.headless,
+                    label=f"Cross-Web {label}",
+                )
+                site_session_id = handle.id
+
+                nav_step = PlannedStep(
+                    step_number=1,
+                    action_type="navigate",
+                    target_description=site_url,
+                    expected_outcome=f"Load {site_url}",
+                    verification_criteria=f"{site_url} loaded",
+                )
+                nav_res = await self.browser_engine.execute_step(
+                    session_id=site_session_id,
+                    step=nav_step,
+                    approved=True,
+                    instruction=objective,
+                )
+                if getattr(nav_res, "status", "completed") != "completed":
+                    raise BrowserActionError(
+                        getattr(nav_res, "error_message", None)
+                        or f"Navigation to {site_url} did not complete (status={getattr(nav_res, 'status', 'unknown')})."
+                    )
+
+                if hasattr(self.browser_engine, "cross_website_search_and_extract"):
+                    structured_ext = await self.browser_engine.cross_website_search_and_extract(
+                        session_id=site_session_id,
+                        site_url=site_url,
+                        search_query=search_query,
+                        keywords=product_keywords,
+                    )
+                    ext_res = StepExecutionResult(
+                        step_number=2,
+                        action_type="extract",
+                        target_description=extract_target,
+                        status="completed",
+                        duration_ms=0,
+                        current_url=site_url,
+                        extracted_data=structured_ext.records,
+                        structured_extraction=structured_ext,
+                    )
+                else:
+                    ext_step = PlannedStep(
+                        step_number=2,
+                        action_type="extract",
+                        target_description=extract_target,
+                        expected_outcome=extract_instruction,
+                        verification_criteria=f"Extracted records from {label}",
+                    )
+                    if ext_step.action_type not in ALLOWED_CROSS_WEBSITE_ACTIONS or _is_excel_step(ext_step):
+                        raise BrowserActionError(
+                            f"Disallowed action '{ext_step.action_type}' blocked before execution."
+                        )
+                    ext_res = await self.browser_engine.execute_step(
+                        session_id=site_session_id,
+                        step=ext_step,
+                        approved=False,
+                        instruction=objective,
+                    )
+
+                if ext_res.status == "pending":
+                    raise BrowserActionError(
+                        f"Extraction step remained pending on {label}; no data extracted."
+                    )
+
+                if ext_res.status == "awaiting_approval":
+                    dur = int((time.perf_counter() - site_perf) * 1000)
+                    reason = ext_res.approval_reason or f"Human approval required on {label}."
+                    step_row.status = "awaiting_approval"
+                    step_row.duration_ms = dur
+                    step_row.note = reason
+                    site_results.append(
+                        CrossWebsiteSiteResult(
+                            website_url=site_url,
+                            website_label=label,
+                            status="awaiting_approval",
+                            duration_ms=dur,
+                            error_message=reason,
+                            verification_passed=False,
+                            verification_detail=reason,
+                        )
+                    )
+                    verifications.append(
+                        {
+                            "id": f"ver-{uuid.uuid4().hex[:8]}",
+                            "label": f"{label} Extraction",
+                            "type": "assertion",
+                            "status": "pending",
+                            "detail": reason,
+                            "confidence": 0.0,
+                            "timestamp": now_iso,
+                        }
+                    )
+                    self._add_log(db, task.id, "INFO", "cross_website", reason, {"url": site_url})
+                    continue
+
+                if ext_res.status != "completed":
+                    raise BrowserActionError(
+                        getattr(ext_res, "error_message", None)
+                        or f"Extraction did not complete on {label} (status={ext_res.status})."
+                    )
+
+                raw_records: List[Dict[str, Any]] = []
+                if ext_res.structured_extraction and ext_res.structured_extraction.records:
+                    raw_records = list(ext_res.structured_extraction.records)
+                elif ext_res.extracted_data:
+                    for item in ext_res.extracted_data:
+                        if isinstance(item, dict):
+                            raw_records.append(item)
+                        elif str(item).strip():
+                            raw_records.append({"title": str(item).strip()})
+
+                if not raw_records:
+                    raise BrowserActionError(f"No structured records extracted from {label}.")
+
+                filtered_records = filter_relevant_cross_website_records(
+                    raw_records,
+                    objective=objective,
+                    website_url=site_url,
+                    urls=urls,
+                )
+                if not filtered_records:
+                    raise BrowserActionError(
+                        f"Extracted records from {label} did not match requested product '{objective}' with complete title and product URL."
+                    )
+                if len(filtered_records) < len(raw_records):
+                    self._add_log(
+                        db,
+                        task.id,
+                        "INFO",
+                        "cross_website",
+                        f"Filtered {len(raw_records) - len(filtered_records)} irrelevant or incomplete record(s) from {label}.",
+                        {"url": site_url, "kept": len(filtered_records), "raw": len(raw_records)},
+                    )
+
+                norm_recs = [
+                    normalize_record_fields(r, site_url, requested_fields=requested_fields)
+                    for r in filtered_records
+                ]
+                all_normalized_records.extend(norm_recs)
+                dur = int((time.perf_counter() - site_perf) * 1000)
+                ver_msg = f"Extracted and verified {len(norm_recs)} record(s) from {label}."
+                step_row.status = "completed"
+                step_row.duration_ms = dur
+                step_row.note = ver_msg
+                site_results.append(
+                    CrossWebsiteSiteResult(
+                        website_url=site_url,
+                        website_label=label,
+                        status="completed",
+                        duration_ms=dur,
+                        verification_passed=True,
+                        verification_detail=ver_msg,
+                        records=norm_recs,
+                    )
+                )
+                verifications.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": f"{label} ({site_url})",
+                        "type": "dom",
+                        "status": "passed",
+                        "detail": ver_msg,
+                        "confidence": 1.0,
+                        "timestamp": now_iso,
+                    }
+                )
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "cross_website",
+                    ver_msg,
+                    {"url": site_url, "record_count": len(norm_recs)},
+                )
+            except BrowserEngineError as exc:
+                dur = int((time.perf_counter() - site_perf) * 1000)
+                err_msg = exc.message
+                err_low = err_msg.lower()
+                is_blocked = any(
+                    kw in err_low
+                    for kw in ("captcha", "anti-bot", "access denied", "access restricted", "http 403")
+                )
+                is_not_found = any(
+                    kw in err_low
+                    for kw in (
+                        "no matching individual product page",
+                        "did not match requested product",
+                    )
+                )
+                if is_blocked:
+                    site_status = "blocked"
+                elif is_not_found:
+                    site_status = "not_found"
+                else:
+                    site_status = "failed"
+                step_row.status = "failed"
+                step_row.duration_ms = dur
+                step_row.note = err_msg
+                site_results.append(
+                    CrossWebsiteSiteResult(
+                        website_url=site_url,
+                        website_label=label,
+                        status=site_status,
+                        duration_ms=dur,
+                        error_message=err_msg,
+                        verification_passed=False,
+                        verification_detail=err_msg,
+                    )
+                )
+                verifications.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": f"{label} ({site_url})",
+                        "type": "dom",
+                        "status": "failed",
+                        "detail": err_msg,
+                        "confidence": 0.0,
+                        "timestamp": now_iso,
+                    }
+                )
+                self._add_log(
+                    db,
+                    task.id,
+                    "ERROR",
+                    "cross_website",
+                    f"{label} failed: {err_msg}",
+                    {"url": site_url, "status": site_status},
+                )
+            except Exception as exc:
+                dur = int((time.perf_counter() - site_perf) * 1000)
+                err_msg = f"Unexpected error on {label}: {exc}"
+                step_row.status = "failed"
+                step_row.duration_ms = dur
+                step_row.note = err_msg
+                site_results.append(
+                    CrossWebsiteSiteResult(
+                        website_url=site_url,
+                        website_label=label,
+                        status="failed",
+                        duration_ms=dur,
+                        error_message=err_msg,
+                        verification_passed=False,
+                        verification_detail=err_msg,
+                    )
+                )
+                verifications.append(
+                    {
+                        "id": f"ver-{uuid.uuid4().hex[:8]}",
+                        "label": f"{label} ({site_url})",
+                        "type": "dom",
+                        "status": "failed",
+                        "detail": err_msg,
+                        "confidence": 0.0,
+                        "timestamp": now_iso,
+                    }
+                )
+                self._add_log(db, task.id, "ERROR", "cross_website", err_msg, {"url": site_url})
+            finally:
+                if site_session_id:
+                    try:
+                        await self.browser_engine.close_session(site_session_id)
+                    except Exception:
+                        pass
+
+        # 3. Build normalized comparison report
+        report = build_comparison_report(
+            task_id=task.id,
+            objective=objective,
+            urls=urls,
+            site_results=site_results,
+            requested_fields=requested_fields,
+        )
+
+        overall_ok = report.outcome in ("success", "partial_success")
+        warnings: List[str] = []
+        if report.outcome == "partial_success":
+            failed_sites = [s.website_label for s in site_results if s.status != "completed"]
+            warnings.append(f"Partial success: failed on {', '.join(failed_sites)}.")
+
+        verifications.append(
+            {
+                "id": f"ver-{uuid.uuid4().hex[:8]}",
+                "label": f"Cross-Website Comparison ({report.outcome.replace('_', ' ').title()})",
+                "type": "assertion",
+                "status": "passed" if overall_ok else "failed",
+                "detail": (
+                    f"Compared {len(urls)} websites; {len(report.conflicting_values)} conflict(s), "
+                    f"{len(report.missing_values)} missing value(s), {len(report.duplicates)} duplicate(s)."
+                ),
+                "confidence": 1.0 if report.outcome == "success" else (0.5 if overall_ok else 0.0),
+                "timestamp": now_iso,
+            }
+        )
+
+        task.completed_at = datetime.now(timezone.utc)
+        task.duration_ms = int((time.perf_counter() - started_perf) * 1000)
+        task.status = (
+            "completed"
+            if report.outcome == "success"
+            else ("partial_success" if report.outcome == "partial_success" else "failed")
+        )
+        task.error_message = (
+            None
+            if report.outcome == "success"
+            else (
+                "; ".join(
+                    f"{s.website_label}: {s.error_message}"
+                    for s in site_results
+                    if s.error_message
+                )
+                or "All target websites failed."
+            )
+        )
+        task.extracted_data_json = [r.model_dump(mode="json") for r in all_normalized_records]
+        task.structured_results_json = {
+            "type": "generic",
+            "records": [r.model_dump(mode="json") for r in all_normalized_records],
+            "total_extracted": len(all_normalized_records),
+            "warnings": warnings,
+            "cross_website_report": report.model_dump(mode="json"),
+        }
+        task.verifications_json = verifications
+
+        self._add_log(
+            db,
+            task.id,
+            "INFO" if overall_ok else "ERROR",
+            "cross_website",
+            f"Cross-Website comparison finished with outcome '{report.outcome}'.",
+            {
+                "outcome": report.outcome,
+                "conflicts": len(report.conflicting_values),
+                "missing": len(report.missing_values),
+                "duplicates": len(report.duplicates),
+            },
+        )
+        db.commit()
+        db.refresh(task)
+        return report

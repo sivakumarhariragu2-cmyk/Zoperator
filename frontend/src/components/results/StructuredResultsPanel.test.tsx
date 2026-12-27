@@ -262,4 +262,41 @@ describe('StructuredResultsPanel', () => {
       'https://news.ycombinator.com/item?id=99999'
     );
   });
+
+  it('displays Cross-Website product URLs from record_url and normalized_values without Markdown wrappers', () => {
+    const cwData: StructuredExtractionResult = {
+      type: 'product',
+      totalExtracted: 2,
+      warnings: [],
+      records: [
+        {
+          website_label: 'amazon.in',
+          record_url: 'https://www.amazon.in/dp/B0CS5Z1234',
+          normalized_values: {
+            title: 'Samsung Galaxy S24 5G (Onyx Black, 256 GB)',
+            price: '₹72,999',
+            url: 'https://www.amazon.in/dp/B0CS5Z1234',
+          },
+        },
+        {
+          website_label: 'flipkart.com',
+          recordUrl: '[Flipkart](https://www.flipkart.com/samsung-galaxy-s24/p/itm3)',
+          normalizedValues: {
+            title: 'Samsung Galaxy S24 5G (Onyx Black, 256 GB)',
+            price: '₹74,999',
+          },
+        },
+      ],
+    };
+
+    render(<StructuredResultsPanel structuredResults={cwData} />);
+    expect(screen.queryByText(/no url available/i)).not.toBeInTheDocument();
+    const links = screen.getAllByRole('link', { name: /view product/i });
+    expect(links).toHaveLength(2);
+    expect(links[0]).toHaveAttribute('href', 'https://www.amazon.in/dp/B0CS5Z1234');
+    expect(links[1]).toHaveAttribute(
+      'href',
+      'https://www.flipkart.com/samsung-galaxy-s24/p/itm3'
+    );
+  });
 });

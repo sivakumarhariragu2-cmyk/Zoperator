@@ -2,6 +2,8 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpRight,
   CheckCircle2,
+  CornerDownRight,
+  GitBranch,
   ListChecks,
   Loader2,
   Play,
@@ -12,10 +14,12 @@ import {
   XCircle,
 } from 'lucide-react';
 import { useOperator } from '../../context/OperatorContext';
-import type { TaskRun, TaskStatus } from '../../types/zoperator';
+import type { TaskRun, TaskStatus, WorkflowTemplate } from '../../types/zoperator';
 import { EmptyState } from '../ui/EmptyState';
 import { GlassCard } from '../ui/GlassCard';
 import { StatusBadge } from '../ui/StatusBadge';
+import { SaveAsWorkflowModal } from '../workflows/SaveAsWorkflowModal';
+import { ContinueTaskModal } from '../modals/ContinueTaskModal';
 
 type StatusFilter = 'all' | TaskStatus;
 
@@ -32,6 +36,7 @@ const STATUS_TABS: { id: StatusFilter; label: string }[] = [
 export const TaskCentreView: React.FC = () => {
   const {
     tasks,
+    workflows,
     busyTaskIds,
     systemHealth,
     activeTaskId,
@@ -41,12 +46,17 @@ export const TaskCentreView: React.FC = () => {
     gmailBusy,
     planTask,
     runTask,
+    replayTask,
+    continueTask,
     approveTask,
     submitTaskAnswers,
     cancelTask,
     startTask,
     setCommandDraft,
   } = useOperator();
+  const [taskToSaveAsWorkflow, setTaskToSaveAsWorkflow] = useState<TaskRun | null>(null);
+  const [taskToContinue, setTaskToContinue] = useState<TaskRun | null>(null);
+  const [savedWorkflowBanner, setSavedWorkflowBanner] = useState<WorkflowTemplate | null>(null);
   const [answerDrafts, setAnswerDrafts] = useState<
     Record<string, Record<string, string | string[]>>
   >({});
@@ -116,6 +126,8 @@ export const TaskCentreView: React.FC = () => {
     switch (status) {
       case 'completed':
         return 'emerald';
+      case 'partial_success':
+        return 'amber';
       case 'running':
       case 'planning':
         return 'mint';
@@ -160,6 +172,28 @@ export const TaskCentreView: React.FC = () => {
           New Command
         </button>
       </div>
+
+      {savedWorkflowBanner && (
+        <GlassCard className="border-emerald-500/30 bg-emerald-500/[0.06] p-3.5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex items-center gap-2 text-xs text-emerald-200">
+              <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+              <span>
+                Saved workflow <strong className="text-white">{savedWorkflowBanner.name}</strong> (
+                <span className="font-mono">{savedWorkflowBanner.id}</span>)
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setActiveSection('workflows')}
+              className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25"
+            >
+              View in Workflows
+              <ArrowUpRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </GlassCard>
+      )}
 
       {/* Filters & Search */}
       <GlassCard className="p-4">
@@ -254,6 +288,26 @@ export const TaskCentreView: React.FC = () => {
                           {task.plan.provider}
                         </span>
                       )}
+                      {task.parentTaskId && (() => {
+                        const firstRec = Array.isArray(task.structuredResults?.records)
+                          ? (task.structuredResults?.records[0] as Record<string, unknown> | undefined)
+                          : undefined;
+                        const isContinuation =
+                          Boolean(firstRec?.routing_mode || firstRec?.source_task_id) ||
+                          task.steps.some((s) =>
+                            ['excel_export', 'csv_export', 'pdf_export', 'filter_results', 'summarize_results', 'compare_results'].includes(s.action)
+                          );
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => setActiveTaskId(task.parentTaskId ?? null)}
+                            title={`Jump to source task ${task.parentTaskId}`}
+                            className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2 py-0.5 font-mono text-[10px] text-emerald-200 hover:bg-emerald-500/20"
+                          >
+                            {isContinuation ? `Continued from ${task.parentTaskId}` : `Replayed from ${task.parentTaskId}`}
+                          </button>
+                        );
+                      })()}
                       {task.isPreview && <StatusBadge label="UI Preview" tone="amber" />}
                     </div>
 
@@ -262,6 +316,61 @@ export const TaskCentreView: React.FC = () => {
                     {task.errorMessage && (
                       <p className="text-xs text-amber-300/90">{task.errorMessage}</p>
                     )}
+
+                    {Array.isArray(task.structuredResults?.records) &&
+                      typeof task.structuredResults.records[0]?.file_path === 'string' &&
+                      (() => {
+                        const exportMeta = task.structuredResults.records[0] as Record<string, unknown>;
+                        const filePath = String(exportMeta.file_path);
+                        const fileUri = `file:///${filePath.replace(/\\/g, '/')}`;
+                        const rowsWritten = Number(exportMeta.rows_written ?? task.structuredResults?.totalExtracted ?? 0);
+                        const routingMode = String(exportMeta.routing_mode ?? 'export_excel');
+                        const sourceTaskId = String(exportMeta.source_task_id ?? task.parentTaskId ?? '');
+                        return (
+                          <div className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.06] p-3 text-xs text-zinc-200">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-1.5">
+                              <span className="font-semibold text-emerald-300">
+                                Continuation Export Summary
+                              </span>
+                              <span className="rounded bg-emerald-500/20 px-2 py-0.5 font-mono text-[10px] text-emerald-200">
+                                {task.status === 'completed' ? 'Verified & Saved' : task.status}
+                              </span>
+                            </div>
+                            <div className="grid grid-cols-1 gap-1 sm:grid-cols-2 text-[11px] text-zinc-300">
+                              <div>
+                                <span className="text-zinc-500">Continuation Task:</span>{' '}
+                                <span className="font-mono text-zinc-100">{task.id}</span>
+                              </div>
+                              {sourceTaskId && (
+                                <div>
+                                  <span className="text-zinc-500">Parent Task:</span>{' '}
+                                  <span className="font-mono text-zinc-100">{sourceTaskId}</span>
+                                </div>
+                              )}
+                              <div>
+                                <span className="text-zinc-500">Routing Mode:</span>{' '}
+                                <span className="font-mono text-emerald-300">{routingMode}</span>
+                              </div>
+                              <div>
+                                <span className="text-zinc-500">Reused Records:</span>{' '}
+                                <span className="font-mono text-zinc-100">{rowsWritten}</span>
+                              </div>
+                            </div>
+                            <div className="mt-2 truncate text-[11px]">
+                              <span className="text-zinc-500">Saved File:</span>{' '}
+                              <a
+                                href={fileUri}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="font-mono text-emerald-300 underline hover:text-emerald-200"
+                                title={filePath}
+                              >
+                                {filePath}
+                              </a>
+                            </div>
+                          </div>
+                        );
+                      })()}
 
                     {Array.isArray(task.structuredResults?.records) &&
                       task.structuredResults.records[0]?.type === 'gmail_draft' &&
@@ -718,15 +827,48 @@ export const TaskCentreView: React.FC = () => {
                       </button>
                     ) : (
                       task.status !== 'awaiting_approval' && (
-                        <button
-                          type="button"
-                          disabled={isBusy}
-                          onClick={() => void startTask(task.prompt, task.mode)}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/[0.07] disabled:opacity-40"
-                        >
-                          <RotateCcw className="h-3 w-3" />
-                          Re-run
-                        </button>
+                        <>
+                          {!task.isPreview &&
+                            Array.isArray(task.plan?.ordered_steps) &&
+                            task.plan.ordered_steps.length > 0 && (
+                              <button
+                                type="button"
+                                disabled={isBusy || !isBackendConnected}
+                                onClick={() => void replayTask(task.id)}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/15 px-3 py-1.5 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-40"
+                              >
+                                {isBusy ? (
+                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                ) : (
+                                  <Play className="h-3 w-3 fill-current" />
+                                )}
+                                Replay Plan
+                              </button>
+                            )}
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void startTask(task.prompt, task.mode)}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-1.5 text-xs font-medium text-zinc-300 hover:bg-white/[0.07] disabled:opacity-40"
+                          >
+                            <RotateCcw className="h-3 w-3" />
+                            Re-run with AI
+                          </button>
+                          {!task.isPreview &&
+                            ['completed', 'partial_success', 'failed', 'paused'].includes(
+                              task.status
+                            ) && (
+                              <button
+                                type="button"
+                                disabled={isBusy || !isBackendConnected}
+                                onClick={() => setTaskToContinue(task)}
+                                className="inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/30 bg-cyan-500/12 px-3 py-1.5 text-xs font-semibold text-cyan-200 hover:bg-cyan-500/20 disabled:opacity-40"
+                              >
+                                <CornerDownRight className="h-3 w-3" />
+                                Continue Task
+                              </button>
+                            )}
+                        </>
                       )
                     )}
 
@@ -737,6 +879,22 @@ export const TaskCentreView: React.FC = () => {
                     >
                       Edit
                     </button>
+
+                    {task.status === 'completed' && !task.isPreview && (
+                      <button
+                        type="button"
+                        disabled={
+                          isBusy || workflows.some((w) => w.sourceTaskId === task.id)
+                        }
+                        onClick={() => setTaskToSaveAsWorkflow(task)}
+                        className="inline-flex items-center gap-1 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20 disabled:cursor-not-allowed disabled:opacity-50"
+                      >
+                        <GitBranch className="h-3 w-3" />
+                        {workflows.some((w) => w.sourceTaskId === task.id)
+                          ? 'Saved as Workflow'
+                          : 'Save as Workflow'}
+                      </button>
+                    )}
 
                     <button
                       type="button"
@@ -753,6 +911,23 @@ export const TaskCentreView: React.FC = () => {
           </div>
         )}
       </GlassCard>
+
+      <SaveAsWorkflowModal
+        task={taskToSaveAsWorkflow}
+        onClose={() => setTaskToSaveAsWorkflow(null)}
+        onSaved={(wf) => setSavedWorkflowBanner(wf)}
+      />
+      <ContinueTaskModal
+        task={taskToContinue}
+        busy={Boolean(taskToContinue && busyTaskIds[taskToContinue.id])}
+        onClose={() => setTaskToContinue(null)}
+        onSubmit={async (tid, cmd) => {
+          const res = await continueTask(tid, cmd);
+          if (res) {
+            setTaskToContinue(null);
+          }
+        }}
+      />
     </div>
   );
 };

@@ -10,6 +10,7 @@ from app.db.base import Base
 if TYPE_CHECKING:
     from app.models.browser_session import BrowserSession
     from app.models.execution_log import ExecutionLog
+    from app.models.workflow import Workflow
 
 
 def utc_now() -> datetime:
@@ -39,6 +40,18 @@ class Task(Base):
         ForeignKey("browser_sessions.id", ondelete="SET NULL"),
         nullable=True,
     )
+    workflow_id: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        ForeignKey("workflows.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    parent_task_id: Mapped[Optional[str]] = mapped_column(
+        String(64),
+        ForeignKey("tasks.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
     target_url: Mapped[Optional[str]] = mapped_column(String(2048), nullable=True)
     duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
@@ -67,6 +80,7 @@ class Task(Base):
         order_by="ExecutionLog.created_at",
     )
     session: Mapped[Optional["BrowserSession"]] = relationship(back_populates="tasks")
+    workflow: Mapped[Optional["Workflow"]] = relationship(back_populates="tasks")
 
 
 class TaskExecutionStep(Base):
