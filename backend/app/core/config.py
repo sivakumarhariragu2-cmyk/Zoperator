@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     cors_origins: List[str] = [
         "http://localhost:5173",
         "http://127.0.0.1:5173",
+        "https://zoperator.vercel.app",
+        "https://zoperator-an7re09wt-hariharans-projects-e1441220.vercel.app",
     ]
 
     # AI Provider Configuration (loaded from environment/.env; no hardcoded secrets)
@@ -98,17 +100,24 @@ class Settings(BaseSettings):
 
     @field_validator("cors_origins", "ai_fallback_providers", "excel_allowed_roots", mode="before")
     @classmethod
-    def parse_cors_origins(cls, value: object) -> List[str]:
+    def parse_cors_origins(cls, value: object, info: object = None) -> List[str]:
+        items: List[str]
         if isinstance(value, str):
             stripped = value.strip()
             if stripped.startswith("["):
                 import json
 
-                return [str(item) for item in json.loads(stripped)]
-            return [origin.strip() for origin in stripped.split(",") if origin.strip()]
-        if isinstance(value, list):
-            return [str(item) for item in value]
-        return ["http://localhost:5173"]
+                items = [str(item).strip() for item in json.loads(stripped)]
+            else:
+                items = [origin.strip() for origin in stripped.split(",") if origin.strip()]
+        elif isinstance(value, list):
+            items = [str(item).strip() for item in value if str(item).strip()]
+        else:
+            items = ["http://localhost:5173"]
+
+        if getattr(info, "field_name", None) == "cors_origins":
+            return [o.rstrip("/") for o in items if o and o != "*"]
+        return items
 
 
 @lru_cache
