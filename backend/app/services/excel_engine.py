@@ -260,6 +260,11 @@ class ExcelAutomationEngine:
         self._lock = threading.Lock()
 
     def _get_worker(self) -> _STAWorker:
+        if sys.platform != "win32":
+            raise ExcelEngineError(
+                "Windows Desktop Excel COM automation is only supported on Windows (pywin32 is unavailable on this platform).",
+                status_code=status.HTTP_501_NOT_IMPLEMENTED,
+            )
         with self._lock:
             if self._worker is None:
                 self._worker = _STAWorker()
