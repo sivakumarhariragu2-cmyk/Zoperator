@@ -2830,7 +2830,20 @@ class TaskOrchestrator:
         product_keywords = extract_product_keywords(objective, urls=urls)
 
         # 2. Visit each website independently with failure isolation
+        _CROSS_SITE_TIMEOUT_SECONDS = 55.0
         for idx, site_url in enumerate(urls, 1):
+            db.refresh(task)
+            if task.status == "cancelled":
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "cross_website",
+                    "Cross-Website execution stopped because task was cancelled.",
+                )
+                db.commit()
+                break
+
             label = site_label_from_url(site_url)
             step_row = TaskExecutionStep(
                 task_id=task.id,
@@ -2840,16 +2853,36 @@ class TaskOrchestrator:
                 status="running",
             )
             db.add(step_row)
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "cross_website",
+                f"[{idx}/{len(urls)}] Opening browser session for {label}.",
+                {"url": site_url, "stage": "session_start"},
+            )
             db.commit()
 
             site_perf = time.perf_counter()
             site_session_id: Optional[str] = None
-            try:
+
+            async def _execute_site_pipeline() -> StepExecutionResult:
+                nonlocal site_session_id
                 handle = await self.browser_engine.create_session(
                     headless=task.headless,
                     label=f"Cross-Web {label}",
                 )
                 site_session_id = handle.id
+
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "cross_website",
+                    f"[{idx}/{len(urls)}] Navigating to {site_url}.",
+                    {"url": site_url, "stage": "navigate"},
+                )
+                db.commit()
 
                 nav_step = PlannedStep(
                     step_number=1,
@@ -2870,6 +2903,16 @@ class TaskOrchestrator:
                         or f"Navigation to {site_url} did not complete (status={getattr(nav_res, 'status', 'unknown')})."
                     )
 
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "cross_website",
+                    f"[{idx}/{len(urls)}] Searching {label} and extracting product data.",
+                    {"url": site_url, "stage": "extract"},
+                )
+                db.commit()
+
                 if hasattr(self.browser_engine, "cross_website_search_and_extract"):
                     structured_ext = await self.browser_engine.cross_website_search_and_extract(
                         session_id=site_session_id,
@@ -2877,7 +2920,7 @@ class TaskOrchestrator:
                         search_query=search_query,
                         keywords=product_keywords,
                     )
-                    ext_res = StepExecutionResult(
+                    return StepExecutionResult(
                         step_number=2,
                         action_type="extract",
                         target_description=extract_target,
@@ -2887,24 +2930,35 @@ class TaskOrchestrator:
                         extracted_data=structured_ext.records,
                         structured_extraction=structured_ext,
                     )
-                else:
-                    ext_step = PlannedStep(
-                        step_number=2,
-                        action_type="extract",
-                        target_description=extract_target,
-                        expected_outcome=extract_instruction,
-                        verification_criteria=f"Extracted records from {label}",
+
+                ext_step = PlannedStep(
+                    step_number=2,
+                    action_type="extract",
+                    target_description=extract_target,
+                    expected_outcome=extract_instruction,
+                    verification_criteria=f"Extracted records from {label}",
+                )
+                if ext_step.action_type not in ALLOWED_CROSS_WEBSITE_ACTIONS or _is_excel_step(ext_step):
+                    raise BrowserActionError(
+                        f"Disallowed action '{ext_step.action_type}' blocked before execution."
                     )
-                    if ext_step.action_type not in ALLOWED_CROSS_WEBSITE_ACTIONS or _is_excel_step(ext_step):
-                        raise BrowserActionError(
-                            f"Disallowed action '{ext_step.action_type}' blocked before execution."
-                        )
-                    ext_res = await self.browser_engine.execute_step(
-                        session_id=site_session_id,
-                        step=ext_step,
-                        approved=False,
-                        instruction=objective,
+                return await self.browser_engine.execute_step(
+                    session_id=site_session_id,
+                    step=ext_step,
+                    approved=False,
+                    instruction=objective,
+                )
+
+            try:
+                try:
+                    ext_res = await asyncio.wait_for(
+                        _execute_site_pipeline(),
+                        timeout=_CROSS_SITE_TIMEOUT_SECONDS,
                     )
+                except asyncio.TimeoutError as timeout_exc:
+                    raise BrowserTimeoutError(
+                        f"Timed out after {int(_CROSS_SITE_TIMEOUT_SECONDS)}s while processing {label}."
+                    ) from timeout_exc
 
                 if ext_res.status == "pending":
                     raise BrowserActionError(
@@ -3107,7 +3161,10 @@ class TaskOrchestrator:
             finally:
                 if site_session_id:
                     try:
-                        await self.browser_engine.close_session(site_session_id)
+                        await asyncio.wait_for(
+                            self.browser_engine.close_session(site_session_id),
+                            timeout=5.0,
+                        )
                     except Exception:
                         pass
 

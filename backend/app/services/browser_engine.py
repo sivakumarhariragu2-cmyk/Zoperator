@@ -1485,10 +1485,13 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
 
         # 0. Honest anti-bot / Access Denied check (never bypass)
         try:
-            page_title_low = ((await page.title()) or "").lower()
+            page_title_low = ((await asyncio.wait_for(page.title(), timeout=5.0)) or "").lower()
             body_head = (
-                await page.evaluate(
-                    "() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 600) : ''"
+                await asyncio.wait_for(
+                    page.evaluate(
+                        "() => (document.body && document.body.innerText) ? document.body.innerText.slice(0, 600) : ''"
+                    ),
+                    timeout=5.0,
                 )
                 or ""
             ).lower()
