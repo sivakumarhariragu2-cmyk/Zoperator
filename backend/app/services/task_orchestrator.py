@@ -1131,14 +1131,15 @@ class TaskOrchestrator:
         if analysis_only:
             async def _inspect_only_on_page() -> Any:
                 handle = self.browser_engine.get_session(session_id)
+                nav_timeout = max(self.browser_engine.navigation_timeout_ms, 30000)
                 await handle.page.goto(
                     form_url,
-                    wait_until="domcontentloaded",
-                    timeout=self.browser_engine.navigation_timeout_ms,
+                    wait_until="commit",
+                    timeout=nav_timeout,
                 )
                 adapter = self.form_engine.select_adapter(form_url)
                 await adapter.wait_until_ready(
-                    handle.page, timeout_ms=self.browser_engine.action_timeout_ms
+                    handle.page, timeout_ms=max(self.browser_engine.action_timeout_ms, 15000)
                 )
                 return await adapter.inspect_form(handle.page)
 
@@ -1227,17 +1228,18 @@ class TaskOrchestrator:
 
         async def _run_on_page() -> FormExecutionReport:
             handle = self.browser_engine.get_session(session_id)
+            nav_timeout = max(self.browser_engine.navigation_timeout_ms, 30000)
             await handle.page.goto(
                 form_url,
-                wait_until="domcontentloaded",
-                timeout=self.browser_engine.navigation_timeout_ms,
+                wait_until="commit",
+                timeout=nav_timeout,
             )
             return await self.form_engine.run_form_workflow(
                 page=handle.page,
                 url=form_url,
                 prompt=task.prompt,
                 field_values=field_values,
-                timeout_ms=self.browser_engine.action_timeout_ms,
+                timeout_ms=max(self.browser_engine.action_timeout_ms, 15000),
             )
 
         try:

@@ -912,8 +912,9 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     wait_until == "commit"
                     or str(getattr(handle, "label", "") or "").startswith("Cross-Web ")
                 )
+                is_google_form = "docs.google.com/forms" in url.lower() or "forms.gle" in url.lower()
                 initial_wait_until = wait_until or (
-                    "commit" if is_cross_website else "domcontentloaded"
+                    "commit" if (is_cross_website or is_google_form) else "domcontentloaded"
                 )
                 try:
                     response = await page.goto(

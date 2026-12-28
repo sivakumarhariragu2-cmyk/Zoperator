@@ -63,32 +63,48 @@ class GoogleFormsAdapter(BaseFormPlatformAdapter):
         )
 
     async def wait_until_ready(self, page: Page, timeout_ms: int = 15000) -> None:
+        container_timeout = max(timeout_ms, 15000)
         try:
-            await page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+            await page.wait_for_load_state("domcontentloaded", timeout=min(container_timeout, 8000))
         except Exception:
             pass
+
+        form_visible = False
         try:
-            await page.wait_for_load_state("load", timeout=min(timeout_ms, 8000))
-        except Exception:
-            pass
-        try:
-            await page.wait_for_selector(
-                (
-                    "form [role='listitem'], form input:not([disabled]), form textarea:not([disabled]), "
-                    "form select, [role='radiogroup'], [role='listbox'], [role='checkbox'], "
-                    "[role='textbox'], [role='button']"
-                ),
-                timeout=min(timeout_ms, 8000),
+            await page.locator(".geS5n").first.wait_for(
+                state="visible", timeout=container_timeout
             )
+            form_visible = True
+        except Exception:
+            try:
+                await page.wait_for_selector(
+                    "form [role='listitem'], [role='radiogroup'], [role='listbox'], form input:not([type='hidden'])",
+                    state="visible",
+                    timeout=min(container_timeout, 5000),
+                )
+                form_visible = True
+            except Exception:
+                form_visible = False
+
+        if not form_visible:
+            cur_url = (page.url or "").lower()
+            if "accounts.google.com" in cur_url:
+                raise RuntimeError(
+                    "Google Form requires Google sign-in (redirected to accounts.google.com)."
+                )
+            raise RuntimeError(
+                "Google Form container (.geS5n) did not become visible within timeout."
+            )
+
+        try:
             # If inputs exist, wait briefly for Google Forms JS hydration to remove initial disabled attribute
             has_disabled = await page.locator("form input[disabled], form textarea[disabled]").count()
             if has_disabled > 0:
                 await page.wait_for_selector(
                     "form input:not([disabled]):not([type='hidden']), form textarea:not([disabled])",
-                    timeout=min(timeout_ms, 5000),
+                    timeout=min(container_timeout, 5000),
                 )
         except Exception:
-            # Delayed rendering fallback: give SPA a brief settle window
             await page.wait_for_timeout(500)
 
     async def _get_accessibility_summary(self, page: Page) -> Optional[Dict[str, Any]]:
