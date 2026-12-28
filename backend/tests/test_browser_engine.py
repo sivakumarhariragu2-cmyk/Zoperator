@@ -504,3 +504,52 @@ def test_http_503_with_captcha_skips_retry_immediately(
 
     assert len(goto_calls) == 1  # No retries attempted
     assert sleep_calls == []
+
+
+def test_linux_browser_launch_uses_chromium_and_never_msedge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.browser_engine as be_mod
+    from app.services.browser_engine import BrowserCrashError
+    from types import SimpleNamespace
+
+    launch_calls: list[dict] = []
+
+    class _FakeChromium:
+        executable_path = "/root/.cache/ms-playwright/chromium/chrome"
+
+        async def launch(self, **kwargs):
+            launch_calls.append(kwargs)
+            return SimpleNamespace(is_connected=lambda: True, close=lambda: None)
+
+    class _FakePW:
+        chromium = _FakeChromium()
+
+        async def stop(self):
+            return None
+
+    class _FakeStart:
+        async def start(self):
+            return _FakePW()
+
+    monkeypatch.setattr(be_mod.sys, "platform", "linux")
+    monkeypatch.setattr(be_mod, "async_playwright", lambda: _FakeStart())
+    monkeypatch.setattr(be_mod.os.path, "exists", lambda _p: True)
+
+    engine = PlaywrightBrowserEngine(headless=True)
+    asyncio.run(engine._start_impl())
+    assert len(launch_calls) == 1
+    assert "channel" not in launch_calls[0]
+    assert "--no-sandbox" in launch_calls[0]["args"]
+    assert "--disable-dev-shm-usage" in launch_calls[0]["args"]
+
+    # Missing Playwright Chromium on Linux must raise actionable error, never try msedge
+    launch_calls.clear()
+    monkeypatch.setattr(be_mod.os.path, "exists", lambda _p: False)
+    import shutil
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
+
+    engine2 = PlaywrightBrowserEngine(headless=True)
+    with pytest.raises(BrowserCrashError, match="playwright install --with-deps chromium"):
+        asyncio.run(engine2._start_impl())
+    assert launch_calls == []

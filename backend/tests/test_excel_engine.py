@@ -406,3 +406,73 @@ def test_type_aware_excel_verification_handles_numbers_decimals_dates_blanks_and
         assert len(bad.mismatches) == 5
     finally:
         engine.shutdown()
+
+
+def test_linux_openpyxl_backend_create_write_formula_format_save_reopen_verify(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import app.services.excel_engine as ee_mod
+
+    allowed = tmp_path / "linux_excel"
+    allowed.mkdir()
+    wb_path = allowed / "budget.xlsx"
+
+    # Auto-selects openpyxl backend when sys.platform == 'linux'
+    monkeypatch.setattr(ee_mod.sys, "platform", "linux")
+    engine = ExcelAutomationEngine(allowed_roots=[allowed], visible=False)
+    assert engine._use_com is False
+
+    sid = engine.create_workbook(sheet_name="Budget")
+    try:
+        engine.write_cells(
+            sid,
+            "Budget!A1:B4",
+            [
+                ["Item", "Amount"],
+                ["Cloud", 100],
+                ["Storage", 200],
+                ["Total", "=SUM(B2:B3)"],
+            ],
+        )
+        fmt = engine.format_cells(sid, "Budget!A1:B1", "bold=true,size=12")
+        assert "bold" in fmt["applied"]
+        assert "autofit" in fmt["applied"]
+
+        saved = engine.save_workbook(sid, wb_path)
+        assert saved == wb_path.resolve()
+        assert saved.is_file() and saved.stat().st_size > 0
+    finally:
+        engine.close_session(sid)
+
+    # Reopen and read back
+    sid2 = engine.open_workbook(wb_path)
+    try:
+        read_back = engine.read_cells(sid2, "Budget!A1:B4")
+        assert read_back[0] == ["Item", "Amount"]
+        assert read_back[3] == ["Total", "=SUM(B2:B3)"]
+    finally:
+        engine.close_session(sid2)
+
+    # Independent verification checks stored formula AND computed value
+    ver = engine.verify_saved_values(
+        wb_path,
+        expected_cells={"B4": 300, "A1": "Item"},
+        sheet_name="Budget",
+    )
+    assert ver.verified is True, ver.mismatches
+
+    ver_formula = engine.verify_saved_values(
+        wb_path,
+        expected_cells={"B4": "=SUM(B2:B3)"},
+        sheet_name="Budget",
+    )
+    assert ver_formula.verified is True, ver_formula.mismatches
+
+    # Check bold font persisted
+    wb_check = openpyxl.load_workbook(str(wb_path), read_only=True)
+    try:
+        assert wb_check["Budget"]["A1"].font.bold is True
+        assert wb_check["Budget"]["A1"].font.size == 12
+    finally:
+        wb_check.close()

@@ -312,12 +312,33 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 sock.bind(("127.0.0.1", 0))
                 cdp_port = sock.getsockname()[1]
             launch_args = [f"--remote-debugging-port={cdp_port}"]
+            if sys.platform != "win32":
+                launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
 
             bundled_path = self._playwright.chromium.executable_path
             if bundled_path and os.path.exists(bundled_path):
                 self._browser = await self._playwright.chromium.launch(
                     headless=self.headless, args=launch_args
                 )
+            elif sys.platform != "win32":
+                import shutil
+
+                sys_browser = (
+                    shutil.which("chromium")
+                    or shutil.which("chromium-browser")
+                    or shutil.which("google-chrome")
+                )
+                if sys_browser:
+                    self._browser = await self._playwright.chromium.launch(
+                        executable_path=sys_browser,
+                        headless=self.headless,
+                        args=launch_args,
+                    )
+                else:
+                    raise BrowserCrashError(
+                        "Playwright Chromium executable is missing on Linux. "
+                        "Run 'playwright install --with-deps chromium' during build."
+                    )
             else:
                 try:
                     self._browser = await self._playwright.chromium.launch(

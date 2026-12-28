@@ -227,6 +227,7 @@ class _ExcelSession:
     workbook: Any
     file_path: Optional[Path] = None
     pid: Optional[int] = None
+    is_com: bool = True
 
 
 class ExcelAutomationEngine:
@@ -245,12 +246,14 @@ class ExcelAutomationEngine:
         allowed_roots: Sequence[Path | str],
         visible: bool = False,
         step_timeout_seconds: float = 20.0,
+        use_com: Optional[bool] = None,
     ) -> None:
         if not allowed_roots:
             raise ValueError("allowed_roots must contain at least one directory.")
         self._allowed_roots: List[Path] = [Path(p).resolve() for p in allowed_roots]
         self._visible = visible
         self._timeout = step_timeout_seconds
+        self._use_com = (sys.platform == "win32") if use_com is None else use_com
         self._worker: Optional[_STAWorker] = None
         self._sessions: Dict[str, _ExcelSession] = {}
         self._task_sessions: Dict[str, str] = {}
@@ -383,10 +386,107 @@ class ExcelAutomationEngine:
             )
         return cleaned[:31]
 
+    @staticmethod
+    def _openpyxl_select_sheet(workbook: Any, sheet_name: Optional[str]) -> Any:
+        if sheet_name:
+            if sheet_name not in workbook.sheetnames:
+                raise ExcelEngineError(
+                    f"Worksheet '{sheet_name}' not found.",
+                    status_code=status.HTTP_404_NOT_FOUND,
+                )
+            return workbook[sheet_name]
+        return workbook.active
+
+    @staticmethod
+    def _evaluate_openpyxl_formula(ws: Any, formula: str) -> Any:
+        """
+        Safely evaluate common Excel formulas (SUM, AVERAGE, MIN, MAX, COUNT, and basic
+        cell arithmetic) from worksheet cell values when saved via openpyxl on Linux.
+        """
+        expr = (formula or "").strip()
+        if not expr.startswith("="):
+            return formula
+        body = expr[1:].strip()
+
+        def _cell_num(coord: str) -> Optional[float]:
+            val = ws[coord.strip()].value
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return float(val)
+            if isinstance(val, str):
+                try:
+                    return float(val.strip())
+                except ValueError:
+                    return None
+            return None
+
+        def _range_nums(rng_str: str) -> List[float]:
+            from openpyxl.utils.cell import range_boundaries
+
+            min_col, min_row, max_col, max_row = range_boundaries(rng_str.strip())
+            nums: List[float] = []
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    v = ws.cell(row=r, column=c).value
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        nums.append(float(v))
+            return nums
+
+        fn_m = re.fullmatch(
+            r"(SUM|AVERAGE|MIN|MAX|COUNT)\(\s*([A-Za-z]{1,3}[1-9][0-9]*(?::[A-Za-z]{1,3}[1-9][0-9]*)?)\s*\)",
+            body,
+            re.IGNORECASE,
+        )
+        if fn_m:
+            fn_name = fn_m.group(1).upper()
+            arg = fn_m.group(2)
+            vals = _range_nums(arg) if ":" in arg else ([v] if (v := _cell_num(arg)) is not None else [])
+            if fn_name == "COUNT":
+                return len(vals)
+            if not vals:
+                return 0
+            if fn_name == "SUM":
+                res = sum(vals)
+            elif fn_name == "AVERAGE":
+                res = sum(vals) / len(vals)
+            elif fn_name == "MIN":
+                res = min(vals)
+            else:
+                res = max(vals)
+            return int(res) if res == int(res) else res
+
+        arith_m = re.fullmatch(
+            r"([A-Za-z]{1,3}[1-9][0-9]*)\s*([+\-*])\s*([A-Za-z]{1,3}[1-9][0-9]*)",
+            body,
+        )
+        if arith_m:
+            a = _cell_num(arith_m.group(1))
+            b = _cell_num(arith_m.group(3))
+            op = arith_m.group(2)
+            if a is not None and b is not None:
+                res = a + b if op == "+" else (a - b if op == "-" else a * b)
+                return int(res) if res == int(res) else res
+
+        return formula
+
     def create_workbook(self, sheet_name: Optional[str] = None) -> str:
         """Create a new isolated workbook session and return its session_id."""
         session_id = f"excel-{uuid.uuid4().hex[:12]}"
         target_sheet = self._sanitize_sheet_name(sheet_name) if sheet_name else None
+
+        if not self._use_com:
+            wb = openpyxl.Workbook()
+            if target_sheet:
+                wb.active.title = target_sheet
+            session = _ExcelSession(
+                session_id=session_id,
+                app=None,
+                workbook=wb,
+                is_com=False,
+            )
+            with self._lock:
+                self._sessions[session_id] = session
+            logger.info("Created openpyxl Excel workbook session %s (sheet=%s)", session_id, target_sheet or "default")
+            return session_id
 
         def _op() -> _ExcelSession:
             app = self._launch_isolated_excel()
@@ -421,9 +521,26 @@ class ExcelAutomationEngine:
         return session_id
 
     def open_workbook(self, file_path: str | Path) -> str:
-        """Open an existing allowed workbook in an isolated Excel instance."""
+        """Open an existing allowed workbook in an isolated Excel instance (or openpyxl on Linux)."""
         resolved = self.validate_path(file_path, must_exist=True)
         session_id = f"excel-{uuid.uuid4().hex[:12]}"
+
+        if not self._use_com:
+            try:
+                wb = openpyxl.load_workbook(filename=str(resolved), data_only=False)
+            except Exception as exc:
+                raise ExcelEngineError(f"Failed to open workbook '{resolved}': {exc}") from exc
+            session = _ExcelSession(
+                session_id=session_id,
+                app=None,
+                workbook=wb,
+                file_path=resolved,
+                is_com=False,
+            )
+            with self._lock:
+                self._sessions[session_id] = session
+            logger.info("Opened openpyxl workbook '%s' in session %s", resolved, session_id)
+            return session_id
 
         def _op() -> _ExcelSession:
             app = self._launch_isolated_excel()
@@ -474,6 +591,28 @@ class ExcelAutomationEngine:
         """Write a scalar value to a cell or a 2D list/tuple to a range."""
         session = self._get_session(session_id)
         target_sheet, target = self._parse_sheet_and_range(cell_or_range, sheet_name)
+
+        if not session.is_com:
+            from openpyxl.utils.cell import range_boundaries
+
+            ws = self._openpyxl_select_sheet(session.workbook, target_sheet)
+            min_col, min_row, max_col, max_row = range_boundaries(target)
+            if isinstance(values, list):
+                for r_offset, row in enumerate(values):
+                    row_vals = row if isinstance(row, (list, tuple)) else [row]
+                    for c_offset, val in enumerate(row_vals):
+                        r_idx = min_row + r_offset
+                        c_idx = min_col + c_offset
+                        if r_idx <= max_row and c_idx <= max_col:
+                            ws.cell(row=r_idx, column=c_idx, value=val)
+            else:
+                ws.cell(row=min_row, column=min_col, value=values)
+            return {
+                "session_id": session_id,
+                "sheet": ws.title,
+                "range": target,
+                "written": values,
+            }
 
         def _op() -> Dict[str, Any]:
             ws = self._select_sheet(session.workbook, target_sheet)
@@ -531,6 +670,18 @@ class ExcelAutomationEngine:
         session = self._get_session(session_id)
         target_sheet, target = self._parse_sheet_and_range(cell_or_range, sheet_name)
 
+        if not session.is_com:
+            from openpyxl.utils.cell import range_boundaries
+
+            ws = self._openpyxl_select_sheet(session.workbook, target_sheet)
+            min_col, min_row, max_col, max_row = range_boundaries(target)
+            if min_col == max_col and min_row == max_row:
+                return ws.cell(row=min_row, column=min_col).value
+            return [
+                [ws.cell(row=r, column=c).value for c in range(min_col, max_col + 1)]
+                for r in range(min_row, max_row + 1)
+            ]
+
         def _op() -> Any:
             ws = self._select_sheet(session.workbook, target_sheet)
             raw = ws.Range(target).Value
@@ -585,7 +736,15 @@ class ExcelAutomationEngine:
                     raise
                 raise ExcelEngineError(f"Failed to save workbook '{target_path}': {exc}") from exc
 
-        saved = self._get_worker().submit(_op, timeout_seconds=self._timeout)
+        saved = (
+            (lambda: (
+                session.workbook.save(str(target_path)),
+                setattr(session, "file_path", target_path),
+                target_path,
+            )[-1])()
+            if not session.is_com
+            else self._get_worker().submit(_op, timeout_seconds=self._timeout)
+        )
         if not saved.is_file() or saved.stat().st_size == 0:
             logger.error("Saved workbook missing or empty on disk: '%s'", saved)
             raise ExcelEngineError(f"Saved workbook missing or empty on disk: '{saved}'")
@@ -648,6 +807,12 @@ class ExcelAutomationEngine:
                 else:
                     target_ws = ws
                 actual = target_ws[valid_coord].value
+                if (
+                    isinstance(actual, str)
+                    and actual.startswith("=")
+                    and not (isinstance(expected, str) and expected.strip().startswith("="))
+                ):
+                    actual = self._evaluate_openpyxl_formula(target_ws, actual)
                 key = f"{coord_sheet}!{valid_coord}" if "!" in coord else valid_coord
                 actual_values[key] = actual
                 if not self._values_match(expected, actual):
@@ -742,6 +907,15 @@ class ExcelAutomationEngine:
             session = self._sessions.pop(session_id, None)
         if session is None:
             return
+        if not session.is_com:
+            try:
+                if session.workbook is not None:
+                    session.workbook.close()
+            except Exception:
+                pass
+            session.workbook = None
+            logger.info("Closed openpyxl Excel session %s", session_id)
+            return
 
         def _op() -> None:
             wb = session.workbook
@@ -786,6 +960,12 @@ class ExcelAutomationEngine:
 
     def get_session_info(self, session_id: str) -> Dict[str, Any]:
         session = self._get_session(session_id)
+        if not session.is_com:
+            return {
+                "session_id": session.session_id,
+                "file_path": str(session.file_path) if session.file_path else None,
+                "active_sheet": session.workbook.active.title,
+            }
 
         def _op() -> Dict[str, Any]:
             return {
@@ -882,6 +1062,43 @@ class ExcelAutomationEngine:
         session = self._get_session(session_id)
         target_sheet, target = self._parse_sheet_and_range(cell_or_range, sheet_name)
         spec_lower = (format_spec or "bold=true").lower()
+
+        if not session.is_com:
+            from openpyxl.styles import Font
+            from openpyxl.utils import get_column_letter
+            from openpyxl.utils.cell import range_boundaries
+
+            ws = self._openpyxl_select_sheet(session.workbook, target_sheet)
+            min_col, min_row, max_col, max_row = range_boundaries(target)
+            applied: List[str] = []
+            is_bold = "bold" in spec_lower or not format_spec
+            is_italic = "italic" in spec_lower
+            size_match = re.search(r"size\s*=?\s*(\d+)", spec_lower)
+            font_size = int(size_match.group(1)) if size_match else None
+            if is_bold:
+                applied.append("bold")
+            if is_italic:
+                applied.append("italic")
+            if font_size is not None:
+                applied.append(f"size={font_size}")
+            font_obj = Font(bold=is_bold, italic=is_italic, size=font_size)
+            for r in range(min_row, max_row + 1):
+                for c in range(min_col, max_col + 1):
+                    ws.cell(row=r, column=c).font = font_obj
+            for c in range(min_col, max_col + 1):
+                col_letter = get_column_letter(c)
+                max_len = max(
+                    (len(str(ws.cell(row=r, column=c).value or "")) for r in range(1, ws.max_row + 1)),
+                    default=10,
+                )
+                ws.column_dimensions[col_letter].width = max(max_len + 4, 12)
+            applied.append("autofit")
+            return {
+                "session_id": session_id,
+                "sheet": ws.title,
+                "range": target,
+                "applied": applied,
+            }
 
         def _op() -> Dict[str, Any]:
             ws = self._select_sheet(session.workbook, target_sheet)
