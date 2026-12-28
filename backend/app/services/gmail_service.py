@@ -106,7 +106,7 @@ class GmailService:
         self._settings = settings or get_settings()
         self._token_path = Path(self._settings.gmail_token_store_path)
         self._lock = threading.Lock()
-        self._pending_states: Dict[str, float] = {}
+        self._pending_states: Dict[str, Dict[str, Any]] = {}
         self._external_client = http_client
         self._gemini_provider = gemini_provider
 
@@ -116,8 +116,24 @@ class GmailService:
             and (self._settings.google_oauth_client_secret or "").strip()
         )
 
+    def _use_db_token_store(self) -> bool:
+        return not (self._settings.database_url or "").strip().startswith("sqlite")
+
     def _load_token_data(self) -> Optional[Dict[str, Any]]:
         with self._lock:
+            if self._use_db_token_store():
+                try:
+                    from app.db.session import SessionLocal
+                    from app.models.gmail_token import GmailTokenRecord
+
+                    with SessionLocal() as db:
+                        row = db.get(GmailTokenRecord, "default")
+                        if row and isinstance(row.token_json, dict):
+                            return dict(row.token_json)
+                        return None
+                except Exception as exc:
+                    logger.warning("Failed to read Gmail token from database: %s", exc)
+                    return None
             if not self._token_path.is_file():
                 return None
             try:
@@ -129,6 +145,31 @@ class GmailService:
 
     def _save_token_data(self, data: Dict[str, Any]) -> None:
         with self._lock:
+            if self._use_db_token_store():
+                try:
+                    from datetime import datetime, timezone
+                    from app.db.session import SessionLocal
+                    from app.models.gmail_token import GmailTokenRecord
+
+                    with SessionLocal() as db:
+                        row = db.get(GmailTokenRecord, "default")
+                        if row is None:
+                            row = GmailTokenRecord(
+                                id="default",
+                                token_json=dict(data),
+                                updated_at=datetime.now(timezone.utc),
+                            )
+                            db.add(row)
+                        else:
+                            row.token_json = dict(data)
+                            row.updated_at = datetime.now(timezone.utc)
+                        db.commit()
+                    return
+                except Exception as exc:
+                    logger.warning("Failed to persist Gmail token to database: %s", exc)
+                    raise GmailAuthError(
+                        "Failed to persist Gmail OAuth token to production database."
+                    ) from exc
             self._token_path.parent.mkdir(parents=True, exist_ok=True)
             self._token_path.write_text(json.dumps(data, indent=2), encoding="utf-8")
             try:
@@ -138,6 +179,19 @@ class GmailService:
 
     def _clear_token_data(self) -> None:
         with self._lock:
+            if self._use_db_token_store():
+                try:
+                    from app.db.session import SessionLocal
+                    from app.models.gmail_token import GmailTokenRecord
+
+                    with SessionLocal() as db:
+                        row = db.get(GmailTokenRecord, "default")
+                        if row is not None:
+                            db.delete(row)
+                            db.commit()
+                except Exception as exc:
+                    logger.warning("Failed to clear Gmail token from database: %s", exc)
+                return
             if self._token_path.is_file():
                 try:
                     self._token_path.unlink()
@@ -208,25 +262,55 @@ class GmailService:
             message=f"Connected as {data.get('email')}" if data.get("email") else "Gmail connected",
         )
 
-    def build_auth_url(self) -> Dict[str, str]:
+    @staticmethod
+    def _is_local_url(url: str) -> bool:
+        low = (url or "").strip().lower()
+        return "127.0.0.1" in low or "localhost" in low
+
+    def build_auth_url(
+        self,
+        *,
+        redirect_uri: Optional[str] = None,
+        frontend_redirect_url: Optional[str] = None,
+    ) -> Dict[str, str]:
         if not self._is_configured():
             raise GmailIntegrationError(
                 "Google OAuth is not configured. Set GOOGLE_OAUTH_CLIENT_ID and GOOGLE_OAUTH_CLIENT_SECRET in backend/.env.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
 
+        configured_redirect = self._settings.google_oauth_redirect_uri.strip()
+        resolved_redirect = (
+            redirect_uri.strip()
+            if redirect_uri and self._is_local_url(configured_redirect)
+            else configured_redirect
+        )
+
+        configured_frontend = self._settings.gmail_frontend_redirect_url.strip().rstrip("/")
+        resolved_frontend = (
+            frontend_redirect_url.strip().rstrip("/")
+            if frontend_redirect_url and self._is_local_url(configured_frontend)
+            else configured_frontend
+        )
+
         state = secrets.token_urlsafe(24)
         now = time.time()
         with self._lock:
             # Prune expired OAuth states (> 10 minutes)
             self._pending_states = {
-                k: v for k, v in self._pending_states.items() if now - v < 600
+                k: v
+                for k, v in self._pending_states.items()
+                if now - float(v.get("issued_at", 0)) < 600
             }
-            self._pending_states[state] = now
+            self._pending_states[state] = {
+                "issued_at": now,
+                "redirect_uri": resolved_redirect,
+                "frontend_redirect_url": resolved_frontend,
+            }
 
         params = {
             "client_id": self._settings.google_oauth_client_id.strip(),
-            "redirect_uri": self._settings.google_oauth_redirect_uri.strip(),
+            "redirect_uri": resolved_redirect,
             "response_type": "code",
             "scope": " ".join(GMAIL_SCOPES),
             "access_type": "offline",
@@ -237,13 +321,24 @@ class GmailService:
         return {
             "auth_url": f"{GOOGLE_AUTH_ENDPOINT}?{urlencode(params)}",
             "state": state,
+            "redirect_uri": resolved_redirect,
+            "frontend_redirect_url": resolved_frontend,
         }
 
-    def _validate_state(self, state: str) -> None:
+    def peek_frontend_redirect_url(self, state: Optional[str]) -> str:
+        if state:
+            with self._lock:
+                entry = self._pending_states.get(state)
+                if entry and entry.get("frontend_redirect_url"):
+                    return str(entry["frontend_redirect_url"]).rstrip("/")
+        return self._settings.gmail_frontend_redirect_url.strip().rstrip("/")
+
+    def _validate_state(self, state: str) -> Dict[str, Any]:
         with self._lock:
-            issued_at = self._pending_states.pop(state, None)
-        if issued_at is None or (time.time() - issued_at) > 600:
+            entry = self._pending_states.pop(state, None)
+        if entry is None or (time.time() - float(entry.get("issued_at", 0))) > 600:
             raise GmailAuthError("Invalid or expired OAuth state parameter. Please try connecting Gmail again.")
+        return entry
 
     async def _post_form(self, url: str, data: Dict[str, str]) -> httpx.Response:
         if self._external_client is not None:
@@ -271,7 +366,10 @@ class GmailService:
                 "Google OAuth credentials are not configured.",
                 status_code=status.HTTP_400_BAD_REQUEST,
             )
-        self._validate_state(state)
+        state_meta = self._validate_state(state)
+        redirect_uri = str(
+            state_meta.get("redirect_uri") or self._settings.google_oauth_redirect_uri.strip()
+        )
 
         token_resp = await self._post_form(
             GOOGLE_TOKEN_ENDPOINT,
@@ -279,7 +377,7 @@ class GmailService:
                 "code": code,
                 "client_id": self._settings.google_oauth_client_id.strip(),
                 "client_secret": self._settings.google_oauth_client_secret.strip(),
-                "redirect_uri": self._settings.google_oauth_redirect_uri.strip(),
+                "redirect_uri": redirect_uri,
                 "grant_type": "authorization_code",
             },
         )

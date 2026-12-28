@@ -98,6 +98,23 @@ class Settings(BaseSettings):
     sarvam_poll_interval_seconds: float = 1.5
     sarvam_timeout_seconds: float = 90.0
 
+    # Production Supabase Storage (optional; local dev uses workspace_documents/)
+    supabase_url: str = ""
+    supabase_service_role_key: str = ""
+    supabase_storage_bucket: str = "zoperator-documents"
+
+    @field_validator("database_url", mode="before")
+    @classmethod
+    def normalize_database_url(cls, value: object) -> str:
+        raw = str(value or "").strip()
+        if not raw:
+            return "sqlite:///./zoperator.db"
+        if raw.startswith("postgres://"):
+            return "postgresql+psycopg://" + raw[len("postgres://") :]
+        if raw.startswith("postgresql://"):
+            return "postgresql+psycopg://" + raw[len("postgresql://") :]
+        return raw
+
     @field_validator("cors_origins", "ai_fallback_providers", "excel_allowed_roots", mode="before")
     @classmethod
     def parse_cors_origins(cls, value: object, info: object = None) -> List[str]:

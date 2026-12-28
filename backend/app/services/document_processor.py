@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 import uuid
 
@@ -68,10 +69,29 @@ class DocumentProcessor:
         sarvam_ocr: Optional[SarvamOCRService] = None,
     ) -> None:
         self._settings = settings or get_settings()
-        self.storage_dir = Path(self._settings.document_storage_dir).resolve()
-        self.storage_dir.mkdir(parents=True, exist_ok=True)
+        self.storage_dir = self._resolve_writable_storage_dir(
+            Path(self._settings.document_storage_dir)
+        )
         self.max_upload_bytes = int(self._settings.document_max_upload_bytes)
         self.sarvam_ocr = sarvam_ocr or SarvamOCRService(settings=self._settings)
+
+    @staticmethod
+    def _resolve_writable_storage_dir(configured: Path) -> Path:
+        """Use configured storage dir if writable; fall back to system temp dir on read-only/ephemeral hosts."""
+        candidates = [
+            configured.resolve(),
+            (Path(tempfile.gettempdir()) / "zoperator_documents").resolve(),
+        ]
+        for candidate in candidates:
+            try:
+                candidate.mkdir(parents=True, exist_ok=True)
+                probe = candidate / ".write_probe"
+                probe.write_bytes(b"")
+                probe.unlink(missing_ok=True)
+                return candidate
+            except OSError as exc:
+                logger.warning("Document storage path '%s' is not writable (%s); trying fallback.", candidate, exc)
+        return configured.resolve()
 
     def sanitize_filename(self, raw_filename: Optional[str]) -> Tuple[str, str]:
         if not raw_filename or not str(raw_filename).strip():
@@ -121,6 +141,7 @@ class DocumentProcessor:
             raise DocumentSecurityError("Resolved storage path escapes workspace_documents.")
 
         dest.write_bytes(content)
+        self._upload_to_supabase_storage(storage_name, content)
         sha256 = hashlib.sha256(content).hexdigest()
         logger.info("Stored original document %s (%s, %d bytes)", doc_id, ext, len(content))
         return {
@@ -137,10 +158,71 @@ class DocumentProcessor:
             return
         try:
             p = Path(storage_path).resolve()
+            self._delete_from_supabase_storage(p.name)
             if p.is_relative_to(self.storage_dir) and p.is_file():
                 p.unlink()
         except OSError as exc:
             logger.warning("Failed to remove stored document file: %s", exc)
+
+    def _supabase_storage_configured(self) -> bool:
+        return bool(
+            (self._settings.supabase_url or "").strip()
+            and (self._settings.supabase_service_role_key or "").strip()
+            and (self._settings.supabase_storage_bucket or "").strip()
+        )
+
+    def _upload_to_supabase_storage(self, object_name: str, content: bytes) -> None:
+        if not self._supabase_storage_configured():
+            return
+        import httpx
+
+        base_url = self._settings.supabase_url.strip().rstrip("/")
+        bucket = self._settings.supabase_storage_bucket.strip()
+        key = self._settings.supabase_service_role_key.strip()
+        url = f"{base_url}/storage/v1/object/{bucket}/{object_name}"
+        try:
+            resp = httpx.post(
+                url,
+                content=content,
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "apikey": key,
+                    "Content-Type": "application/octet-stream",
+                    "x-upsert": "true",
+                },
+                timeout=30.0,
+            )
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Supabase Storage upload returned HTTP %s for '%s'",
+                    resp.status_code,
+                    object_name,
+                )
+        except Exception as exc:
+            logger.warning("Supabase Storage upload skipped/failed for '%s': %s", object_name, exc)
+
+    def _delete_from_supabase_storage(self, object_name: str) -> None:
+        if not self._supabase_storage_configured() or not object_name:
+            return
+        import httpx
+
+        base_url = self._settings.supabase_url.strip().rstrip("/")
+        bucket = self._settings.supabase_storage_bucket.strip()
+        key = self._settings.supabase_service_role_key.strip()
+        url = f"{base_url}/storage/v1/object/{bucket}"
+        try:
+            httpx.request(
+                "DELETE",
+                url,
+                json={"prefixes": [object_name]},
+                headers={
+                    "Authorization": f"Bearer {key}",
+                    "apikey": key,
+                },
+                timeout=15.0,
+            )
+        except Exception as exc:
+            logger.warning("Supabase Storage delete failed for '%s': %s", object_name, exc)
 
     def _resolve_tesseract_cmd(self) -> Optional[str]:
         configured = (self._settings.tesseract_cmd or "").strip()

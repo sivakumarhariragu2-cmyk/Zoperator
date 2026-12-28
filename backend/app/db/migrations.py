@@ -23,6 +23,7 @@ REQUIRED_TABLES = frozenset(
         "workflows",
         "documents",
         "browser_sessions",
+        "gmail_tokens",
     }
 )
 
