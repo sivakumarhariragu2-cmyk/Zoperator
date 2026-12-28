@@ -1,0 +1,12 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.env
+.gmail_tokens.json
+zoperator.db
+zoperator.db-*
+workspace_documents/
+workspace_excel/
+tests/
