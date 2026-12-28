@@ -2875,36 +2875,48 @@ class TaskOrchestrator:
                 handle = await self.browser_engine.create_session(
                     headless=task.headless,
                     label=f"Cross-Web {label}",
+                    block_heavy_resources=True,
                 )
                 site_session_id = handle.id
+
+                from urllib.parse import quote_plus, urlparse as _urlparse
+
+                parsed_site = _urlparse(site_url)
+                initial_nav_url = site_url
+                if search_query and (parsed_site.path or "") in ("", "/"):
+                    if "amazon." in label:
+                        initial_nav_url = f"https://www.amazon.in/s?k={quote_plus(search_query)}"
+                    elif "flipkart." in label:
+                        initial_nav_url = f"https://www.flipkart.com/search?q={quote_plus(search_query)}"
 
                 self._add_log(
                     db,
                     task.id,
                     "INFO",
                     "cross_website",
-                    f"[{idx}/{len(urls)}] Navigating to {site_url}.",
-                    {"url": site_url, "stage": "navigate"},
+                    f"[{idx}/{len(urls)}] Navigating to {initial_nav_url}.",
+                    {"url": initial_nav_url, "stage": "navigate"},
                 )
                 db.commit()
 
                 nav_step = PlannedStep(
                     step_number=1,
                     action_type="navigate",
-                    target_description=site_url,
-                    expected_outcome=f"Load {site_url}",
-                    verification_criteria=f"{site_url} loaded",
+                    target_description=initial_nav_url,
+                    expected_outcome=f"Load {initial_nav_url}",
+                    verification_criteria=f"{label} loaded",
                 )
                 nav_res = await self.browser_engine.execute_step(
                     session_id=site_session_id,
                     step=nav_step,
                     approved=True,
                     instruction=objective,
+                    wait_until="commit",
                 )
                 if getattr(nav_res, "status", "completed") != "completed":
                     raise BrowserActionError(
                         getattr(nav_res, "error_message", None)
-                        or f"Navigation to {site_url} did not complete (status={getattr(nav_res, 'status', 'unknown')})."
+                        or f"Navigation to {initial_nav_url} did not complete (status={getattr(nav_res, 'status', 'unknown')})."
                     )
 
                 self._add_log(

@@ -657,10 +657,16 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         headless: Optional[bool] = None,
         label: str = "Managed Chromium Session",
         engine: str = "chromium",
+        block_heavy_resources: bool = False,
     ) -> BrowserSessionHandle:
         """Provision a new isolated BrowserContext + Page for the requested genuine engine."""
         return await self._run_pw(
-            self._create_session_impl(headless=headless, label=label, engine=engine)
+            self._create_session_impl(
+                headless=headless,
+                label=label,
+                engine=engine,
+                block_heavy_resources=block_heavy_resources,
+            )
         )
 
     async def _create_session_impl(
@@ -668,6 +674,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         headless: Optional[bool] = None,
         label: str = "Managed Chromium Session",
         engine: str = "chromium",
+        block_heavy_resources: bool = False,
     ) -> BrowserSessionHandle:
         engine_key = self._normalize_engine_name(engine)
         if headless is not None and headless != self.headless and self._browser is None and not self._extra_browsers:
@@ -678,6 +685,31 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             context = await target_browser.new_context(
                 viewport={"width": self.viewport_width, "height": self.viewport_height}
             )
+            if block_heavy_resources:
+                _ad_hosts = (
+                    "googletagmanager.com",
+                    "google-analytics.com",
+                    "doubleclick.net",
+                    "amazon-adsystem.com",
+                    "connect.facebook.net",
+                    "hotjar.com",
+                    "clarity.ms",
+                )
+
+                async def _abort_heavy(route) -> None:
+                    try:
+                        req = route.request
+                        if req.resource_type in ("image", "media", "font") or any(
+                            h in req.url.lower() for h in _ad_hosts
+                        ):
+                            await route.abort()
+                            return
+                    except Exception:
+                        pass
+                    await route.continue_()
+
+                await context.route("**/*", _abort_heavy)
+
             page = await context.new_page()
             page.set_default_navigation_timeout(self.navigation_timeout_ms)
             page.set_default_timeout(self.action_timeout_ms)
@@ -1851,58 +1883,76 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
 
         # 1. If we are on a homepage / storefront / search page, search and open a matching product page
         if search_query and not is_individual_product_url(current_url):
-            if "flipkart." in site_label:
-                try:
-                    close_btn = page.locator("button.b3wTlE, span._30XB9F, button:has-text('✕')").first
-                    if await close_btn.count() > 0 and await close_btn.is_visible():
-                        await close_btn.click(timeout=1500)
-                        await asyncio.sleep(0.3)
-                except Exception:
-                    pass
-                try:
-                    await page.locator("input[name='q'], input[title*='Search' i]").first.wait_for(
-                        state="visible", timeout=3000
-                    )
-                except Exception:
-                    pass
+            already_on_search = "/s?" in current_url.lower() or "/search?" in current_url.lower()
+            if already_on_search:
+                if "amazon." in site_label:
+                    try:
+                        await page.locator('div[data-component-type="s-search-result"]').first.wait_for(
+                            state="attached", timeout=4500
+                        )
+                    except Exception:
+                        pass
+                elif "flipkart." in site_label:
+                    try:
+                        await page.locator('div[data-id] a[href*="/p/"], a[href*="/p/"]').first.wait_for(
+                            state="attached", timeout=4500
+                        )
+                    except Exception:
+                        pass
+                search_input = None
+            else:
+                if "flipkart." in site_label:
+                    try:
+                        close_btn = page.locator("button.b3wTlE, span._30XB9F, button:has-text('✕')").first
+                        if await close_btn.count() > 0 and await close_btn.is_visible():
+                            await close_btn.click(timeout=1500)
+                            await asyncio.sleep(0.3)
+                    except Exception:
+                        pass
+                    try:
+                        await page.locator("input[name='q'], input[title*='Search' i]").first.wait_for(
+                            state="visible", timeout=3000
+                        )
+                    except Exception:
+                        pass
 
-            search_selectors: List[str] = []
-            if "amazon." in site_label:
-                search_selectors.extend(["input#twotabsearchtextbox", "input[name='field-keywords']"])
-            elif "flipkart." in site_label:
-                search_selectors.extend(["input[name='q']", "input[title*='Search' i]"])
-            elif "croma." in site_label:
-                search_selectors.extend(["input#searchV2", "input[placeholder*='looking for' i]"])
-            search_selectors.extend(
-                [
-                    "input[type='search']",
-                    "input[placeholder*='Search' i]",
-                    "input[aria-label*='Search' i]",
-                    "[role='searchbox']",
-                ]
-            )
+                search_selectors: List[str] = []
+                if "amazon." in site_label:
+                    search_selectors.extend(["input#twotabsearchtextbox", "input[name='field-keywords']"])
+                elif "flipkart." in site_label:
+                    search_selectors.extend(["input[name='q']", "input[title*='Search' i]"])
+                elif "croma." in site_label:
+                    search_selectors.extend(["input#searchV2", "input[placeholder*='looking for' i]"])
+                search_selectors.extend(
+                    [
+                        "input[type='search']",
+                        "input[placeholder*='Search' i]",
+                        "input[aria-label*='Search' i]",
+                        "[role='searchbox']",
+                    ]
+                )
 
-            search_input = None
-            for sel in search_selectors:
-                try:
-                    loc = page.locator(sel)
-                    cnt = await loc.count()
-                    if cnt == 0:
-                        continue
-                    if cnt == 1:
-                        try:
-                            await loc.first.wait_for(state="visible", timeout=2500)
-                        except PlaywrightTimeoutError:
-                            pass
-                    for idx in range(min(cnt, 4)):
-                        cand = loc.nth(idx)
-                        if await cand.is_visible():
-                            search_input = cand
+                search_input = None
+                for sel in search_selectors:
+                    try:
+                        loc = page.locator(sel)
+                        cnt = await loc.count()
+                        if cnt == 0:
+                            continue
+                        if cnt == 1:
+                            try:
+                                await loc.first.wait_for(state="visible", timeout=2500)
+                            except PlaywrightTimeoutError:
+                                pass
+                        for idx in range(min(cnt, 4)):
+                            cand = loc.nth(idx)
+                            if await cand.is_visible():
+                                search_input = cand
+                                break
+                        if search_input is not None:
                             break
-                    if search_input is not None:
-                        break
-                except Exception:
-                    continue
+                    except Exception:
+                        continue
 
             if search_input is not None:
                 try:
@@ -2026,11 +2076,18 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     if "amazon." in site_label:
                         try:
                             await page.locator('div[data-component-type="s-search-result"]').first.wait_for(
-                                state="attached", timeout=6000
+                                state="attached", timeout=4500
                             )
                         except PlaywrightTimeoutError:
                             pass
-                    await asyncio.sleep(1.5)
+                    elif "flipkart." in site_label:
+                        try:
+                            await page.locator('div[data-id] a[href*="/p/"], a[href*="/p/"]').first.wait_for(
+                                state="attached", timeout=4500
+                            )
+                        except PlaywrightTimeoutError:
+                            pass
+                    await asyncio.sleep(0.4)
                     try:
                         s_body = (
                             await asyncio.wait_for(
@@ -2112,7 +2169,11 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     nav_res.error_message or f"Failed to open product page on {site_label}."
                 )
             page = handle.page
-            await asyncio.sleep(1.5)
+            try:
+                await page.wait_for_load_state("domcontentloaded", timeout=6000)
+            except PlaywrightTimeoutError:
+                pass
+            await asyncio.sleep(0.4)
 
         # 2. Extract product fields using site-specific selectors + universal fallbacks with bounded retries
         return await self._extract_pdp_record_from_page(
