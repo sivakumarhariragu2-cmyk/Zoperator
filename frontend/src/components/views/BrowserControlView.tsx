@@ -1,11 +1,14 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
+  Camera,
   Clock,
   Eye,
   Globe,
   History,
+  Layers,
   Monitor,
+  Play,
   Plus,
   Power,
   RefreshCw,
@@ -13,6 +16,12 @@ import {
   Shield,
 } from 'lucide-react';
 import { useOperator } from '../../context/OperatorContext';
+import { apiClient } from '../../services/api';
+import type {
+  BrowserEngineInfo,
+  BrowserSessionScreenshot,
+  CrossBrowserCheckResponse,
+} from '../../types/zoperator';
 import { EmptyState } from '../ui/EmptyState';
 import { GlassCard } from '../ui/GlassCard';
 import { StatusBadge } from '../ui/StatusBadge';
@@ -32,10 +41,12 @@ export const BrowserControlView: React.FC = () => {
     inspectSession,
     navigateSession,
     refreshSession,
+    screenshotSession,
     refreshSessions,
     stopSession,
     systemHealth,
     activeTask,
+    settings,
   } = useOperator();
 
   const isBackendConnected = systemHealth.status === 'connected';
@@ -51,11 +62,35 @@ export const BrowserControlView: React.FC = () => {
   );
 
   const [selectedId, setSelectedId] = useState<string>('');
+  const [selectedEngine, setSelectedEngine] = useState<string>('chromium');
+  const [engines, setEngines] = useState<BrowserEngineInfo[]>([]);
   const [urlInput, setUrlInput] = useState<string>('');
+  const [screenshot, setScreenshot] = useState<BrowserSessionScreenshot | null>(null);
+  const [crossBrowserUrl, setCrossBrowserUrl] = useState<string>('https://example.com');
+  const [crossBrowserEngines, setCrossBrowserEngines] = useState<string[]>([
+    'chromium',
+    'firefox',
+    'webkit',
+    'msedge',
+  ]);
+  const [crossBrowserReport, setCrossBrowserReport] =
+    useState<CrossBrowserCheckResponse | null>(null);
+  const [crossBrowserError, setCrossBrowserError] = useState<string | null>(null);
+  const [crossBrowserRunning, setCrossBrowserRunning] = useState(false);
   const [inspectErrorBySession, setInspectErrorBySession] = useState<Record<string, string>>({});
   const [busyAction, setBusyAction] = useState<
-    'start' | 'navigate' | 'refresh' | 'inspect' | 'stop' | 'history' | null
+    'start' | 'navigate' | 'refresh' | 'inspect' | 'screenshot' | 'stop' | 'history' | null
   >(null);
+
+  useEffect(() => {
+    if (!isBackendConnected) return;
+    void apiClient
+      .getBrowserEngines()
+      .then((list) => setEngines(list))
+      .catch(() => {
+        // fallback to default chromium option
+      });
+  }, [isBackendConnected]);
 
   const selected = useMemo(
     () => activeSessions.find((s) => s.id === selectedId) ?? activeSessions[0] ?? null,
@@ -78,13 +113,49 @@ export const BrowserControlView: React.FC = () => {
   const handleStartSession = async () => {
     setBusyAction('start');
     try {
-      const created = await startSession();
+      const label = `Managed ${selectedEngine.toUpperCase()} Session`;
+      const created = await startSession(label, selectedEngine);
       if (created) {
         setSelectedId(created.id);
         setUrlInput(created.currentUrl || '');
+        setScreenshot(null);
       }
     } finally {
       setBusyAction(null);
+    }
+  };
+
+  const handleCaptureScreenshot = async () => {
+    if (!selected) return;
+    setBusyAction('screenshot');
+    try {
+      const shot = await screenshotSession(selected.id);
+      if (shot) {
+        setScreenshot(shot);
+      }
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRunCrossBrowser = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isBackendConnected || !crossBrowserUrl.trim() || crossBrowserEngines.length === 0) return;
+    setCrossBrowserRunning(true);
+    setCrossBrowserError(null);
+    try {
+      const report = await apiClient.runCrossBrowserCheck({
+        url: crossBrowserUrl.trim(),
+        engines: crossBrowserEngines,
+        headless: settings.headlessBrowser,
+      });
+      setCrossBrowserReport(report);
+    } catch (err) {
+      setCrossBrowserError(
+        err instanceof Error ? err.message : 'Cross-browser check failed.'
+      );
+    } finally {
+      setCrossBrowserRunning(false);
     }
   };
 
@@ -167,6 +238,26 @@ export const BrowserControlView: React.FC = () => {
             tone={isBackendConnected ? 'emerald' : 'rose'}
             pulse={isBackendConnected}
           />
+          <select
+            aria-label="Browser Engine"
+            value={selectedEngine}
+            onChange={(e) => setSelectedEngine(e.target.value)}
+            className="rounded-xl border border-white/10 bg-black/50 px-3 py-2 text-xs text-zinc-100 focus:border-emerald-500/50 focus:outline-none"
+          >
+            {(engines.length > 0
+              ? engines
+              : [
+                  { engine: 'chromium', displayName: 'Chromium', available: true },
+                  { engine: 'firefox', displayName: 'Firefox', available: false },
+                  { engine: 'webkit', displayName: 'WebKit', available: false },
+                  { engine: 'msedge', displayName: 'Microsoft Edge', available: false },
+                ]
+            ).map((eng) => (
+              <option key={eng.engine} value={eng.engine}>
+                {eng.displayName} {eng.available ? '' : '(Unavailable)'}
+              </option>
+            ))}
+          </select>
           <button
             type="button"
             disabled={!isBackendConnected || busyAction === 'start'}
@@ -285,6 +376,16 @@ export const BrowserControlView: React.FC = () => {
                 >
                   <Eye className="h-3.5 w-3.5" />
                   Inspect
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => void handleCaptureScreenshot()}
+                  disabled={busyAction !== null}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-1.5 text-xs font-medium text-zinc-200 hover:bg-white/[0.08] disabled:opacity-40"
+                >
+                  <Camera className="h-3.5 w-3.5" />
+                  {busyAction === 'screenshot' ? 'Capturing…' : 'Screenshot'}
                 </button>
 
                 <button
@@ -410,9 +511,139 @@ export const BrowserControlView: React.FC = () => {
                 </p>
               )}
             </div>
+
+            {screenshot && screenshot.sessionId === selected.id && (
+              <div className="rounded-xl border border-white/[0.07] bg-black/40 p-4 space-y-2.5">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-semibold text-white">
+                    Live Screenshot ({screenshot.pageTitle || screenshot.currentUrl || 'Page'})
+                  </span>
+                  <span className="font-mono text-[11px] text-zinc-400">
+                    {formatTimestamp(screenshot.capturedAt)}
+                  </span>
+                </div>
+                <img
+                  src={`data:${screenshot.mimeType};base64,${screenshot.imageBase64}`}
+                  alt={`Screenshot of ${screenshot.currentUrl}`}
+                  className="max-h-72 w-full rounded-lg border border-white/10 object-contain bg-black"
+                />
+              </div>
+            )}
           </GlassCard>
         </div>
       )}
+
+      {/* Cross-Browser Intelligence */}
+      <GlassCard className="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-white/[0.06] pb-3">
+          <div className="flex items-center gap-2">
+            <Layers className="h-4 w-4 text-emerald-400" />
+            <h2 className="font-display text-sm font-semibold text-white">
+              Cross-Browser Intelligence
+            </h2>
+          </div>
+          <span className="text-xs text-zinc-400">
+            Verify real navigation and DOM extraction across genuine browser engines.
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleRunCrossBrowser(e)} className="space-y-3">
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={crossBrowserUrl}
+              onChange={(e) => setCrossBrowserUrl(e.target.value)}
+              placeholder="https://example.com"
+              className="flex-1 min-w-[220px] rounded-xl border border-white/10 bg-black/50 px-3.5 py-2 text-xs text-zinc-100 placeholder:text-zinc-500 focus:border-emerald-500/50 focus:outline-none"
+            />
+            <button
+              type="submit"
+              disabled={!isBackendConnected || crossBrowserRunning || crossBrowserEngines.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-4 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+            >
+              <Play className="h-3.5 w-3.5" />
+              {crossBrowserRunning ? 'Running Check…' : 'Run Cross-Browser Check'}
+            </button>
+          </div>
+
+          <div className="flex flex-wrap gap-3 text-xs text-zinc-300">
+            {['chromium', 'firefox', 'webkit', 'msedge'].map((engKey) => {
+              const info = engines.find((i) => i.engine === engKey);
+              const checked = crossBrowserEngines.includes(engKey);
+              return (
+                <label key={engKey} className="inline-flex items-center gap-1.5 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={(e) => {
+                      if (e.target.checked) {
+                        setCrossBrowserEngines((prev) => [...prev, engKey]);
+                      } else {
+                        setCrossBrowserEngines((prev) => prev.filter((x) => x !== engKey));
+                      }
+                    }}
+                    className="rounded border-white/20 bg-black/50 text-emerald-500"
+                  />
+                  <span>{info?.displayName ?? engKey}</span>
+                  {info && !info.available && (
+                    <span className="text-[10px] text-amber-300">(Unavailable)</span>
+                  )}
+                </label>
+              );
+            })}
+          </div>
+        </form>
+
+        {crossBrowserError && (
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-200">
+            {crossBrowserError}
+          </div>
+        )}
+
+        {crossBrowserReport && (
+          <div className="grid gap-3 md:grid-cols-2">
+            {crossBrowserReport.results.map((res) => (
+              <div
+                key={res.engine}
+                className="rounded-xl border border-white/[0.07] bg-black/35 p-3.5 space-y-1.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-white">{res.displayName}</span>
+                  <div className="flex items-center gap-2">
+                    <span className="font-mono text-[11px] text-zinc-400">
+                      {res.durationMs}ms
+                    </span>
+                    <StatusBadge
+                      label={res.status.toUpperCase()}
+                      tone={
+                        res.status === 'passed'
+                          ? 'emerald'
+                          : res.status === 'unavailable'
+                          ? 'amber'
+                          : 'rose'
+                      }
+                    />
+                  </div>
+                </div>
+                {res.pageTitle && (
+                  <div className="text-zinc-200">
+                    <span className="text-zinc-400">Title:</span> {res.pageTitle}
+                  </div>
+                )}
+                {res.heading && (
+                  <div className="text-zinc-300">
+                    <span className="text-zinc-400">Heading:</span> {res.heading}
+                  </div>
+                )}
+                {res.textSnippet && (
+                  <div className="text-zinc-400 line-clamp-2">{res.textSnippet}</div>
+                )}
+                {res.error && <div className="text-rose-300">{res.error}</div>}
+              </div>
+            ))}
+          </div>
+        )}
+      </GlassCard>
 
       {/* Session History */}
       <GlassCard className="p-5 space-y-4">

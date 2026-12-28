@@ -18,6 +18,7 @@ import type {
   AuthUser,
   BrowserSession,
   BrowserSessionDomSummary,
+  BrowserSessionScreenshot,
   ExecutionMode,
   GeneratedFileItem,
   GmailStatus,
@@ -130,10 +131,11 @@ interface OperatorContextValue {
   ) => Promise<WorkflowTemplate | null>;
   sessions: BrowserSession[];
   inspectedDomBySession: Record<string, BrowserSessionDomSummary>;
-  startSession: (label?: string) => Promise<BrowserSession | null>;
+  startSession: (label?: string, engine?: string) => Promise<BrowserSession | null>;
   inspectSession: (sessionId: string) => Promise<BrowserSession | null>;
   navigateSession: (sessionId: string, url: string) => Promise<BrowserSession | null>;
   refreshSession: (sessionId: string) => Promise<BrowserSession | null>;
+  screenshotSession: (sessionId: string) => Promise<BrowserSessionScreenshot | null>;
   refreshSessions: () => Promise<void>;
   stopSession: (sessionId: string) => Promise<void>;
   controlSession: (
@@ -1379,17 +1381,17 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   );
 
   const startSession = useCallback(
-    async (label = 'Managed Chromium Session'): Promise<BrowserSession | null> => {
+    async (label = 'Managed Chromium Session', engine = 'chromium'): Promise<BrowserSession | null> => {
       if (systemHealth.status !== 'connected') {
         pushToast({
           title: 'Backend Offline',
-          description: 'Connect FastAPI to launch a real Chromium session.',
+          description: 'Connect FastAPI to launch a real browser session.',
           tone: 'amber',
         });
         return null;
       }
       try {
-        const created = await apiClient.startSession(label, settings.headlessBrowser);
+        const created = await apiClient.startSession(label, settings.headlessBrowser, engine);
         setSessions((prev) => [created, ...prev.filter((s) => !s.isPreview && s.id !== created.id)]);
         pushToast({
           title: 'Browser Session Started',
@@ -1407,6 +1409,29 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [pushToast, settings.headlessBrowser, systemHealth.status]
+  );
+
+  const screenshotSession = useCallback(
+    async (sessionId: string): Promise<BrowserSessionScreenshot | null> => {
+      if (systemHealth.status !== 'connected') return null;
+      try {
+        const shot = await apiClient.screenshotSession(sessionId);
+        pushToast({
+          title: 'Screenshot Captured',
+          description: shot.pageTitle || shot.currentUrl || sessionId,
+          tone: 'emerald',
+        });
+        return shot;
+      } catch (err) {
+        pushToast({
+          title: 'Screenshot Failed',
+          description: extractErrorMessage(err, 'Unable to capture screenshot'),
+          tone: 'rose',
+        });
+        return null;
+      }
+    },
+    [pushToast, systemHealth.status]
   );
 
   const refreshSessions = useCallback(async () => {
@@ -1587,6 +1612,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       inspectSession,
       navigateSession,
       refreshSession,
+      screenshotSession,
       refreshSessions,
       stopSession,
       controlSession,
@@ -1659,6 +1685,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       inspectSession,
       navigateSession,
       refreshSession,
+      screenshotSession,
       refreshSessions,
       stopSession,
       controlSession,

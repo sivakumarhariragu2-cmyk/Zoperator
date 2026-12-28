@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 import asyncio
+import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
@@ -255,6 +256,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         self._playwright: Optional[Playwright] = None
         self._browser: Optional[Browser] = None
         self._http1_browser: Optional[Browser] = None
+        self._extra_browsers: Dict[str, Browser] = {}
         self._sessions: Dict[str, BrowserSessionHandle] = {}
         self._dedicated_loop: Optional[asyncio.AbstractEventLoop] = None
         self._loop_thread: Optional[threading.Thread] = None
@@ -474,6 +476,13 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 pass
             self._http1_browser = None
 
+        for b_key, b_inst in list(self._extra_browsers.items()):
+            try:
+                await b_inst.close()
+            except Exception:
+                pass
+            self._extra_browsers.pop(b_key, None)
+
         if self._playwright is not None:
             try:
                 await self._playwright.stop()
@@ -481,39 +490,174 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 pass
             self._playwright = None
 
+    _ENGINE_DISPLAY_NAMES = {
+        "chromium": "Chromium",
+        "firefox": "Firefox",
+        "webkit": "WebKit",
+        "msedge": "Microsoft Edge",
+    }
+
+    @classmethod
+    def _normalize_engine_name(cls, engine: Optional[str]) -> str:
+        raw = (engine or "chromium").strip().lower()
+        aliases = {
+            "chrome": "chromium",
+            "edge": "msedge",
+            "microsoft edge": "msedge",
+        }
+        normalized = aliases.get(raw, raw)
+        if normalized not in cls._ENGINE_DISPLAY_NAMES:
+            raise BrowserActionError(
+                f"Unsupported browser engine '{engine}'. Supported: {sorted(cls._ENGINE_DISPLAY_NAMES)}"
+            )
+        return normalized
+
+    async def detect_browser_engines(self) -> List[Dict[str, Any]]:
+        return await self._run_pw(self._detect_browser_engines_impl())
+
+    async def _detect_browser_engines_impl(self) -> List[Dict[str, Any]]:
+        import shutil
+
+        if self._playwright is None:
+            self._playwright = await async_playwright().start()
+
+        results: List[Dict[str, Any]] = []
+        for eng_key in ("chromium", "firefox", "webkit"):
+            browser_type = getattr(self._playwright, eng_key)
+            bundled = browser_type.executable_path
+            if eng_key == "chromium" and sys.platform != "win32":
+                exe = self._find_linux_chromium_executable(bundled, self.headless)
+                avail = bool(exe and os.path.exists(exe))
+                reason = None if avail else "Playwright Chromium binary not installed on Linux."
+            else:
+                exe = bundled
+                avail = bool(exe and os.path.exists(exe))
+                reason = (
+                    None
+                    if avail
+                    else f"{self._ENGINE_DISPLAY_NAMES[eng_key]} binary not installed. Run 'playwright install {eng_key}'."
+                )
+            results.append(
+                {
+                    "engine": eng_key,
+                    "display_name": self._ENGINE_DISPLAY_NAMES[eng_key],
+                    "available": avail,
+                    "reason": reason,
+                    "executable_path": exe if avail else None,
+                }
+            )
+
+        # Genuine Microsoft Edge detection (never label Chromium as Edge)
+        edge_exe: Optional[str] = None
+        if sys.platform == "win32":
+            for cand in (
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+                shutil.which("msedge"),
+            ):
+                if cand and os.path.exists(cand):
+                    edge_exe = cand
+                    break
+        else:
+            edge_exe = shutil.which("microsoft-edge") or shutil.which("msedge")
+        results.append(
+            {
+                "engine": "msedge",
+                "display_name": "Microsoft Edge",
+                "available": bool(edge_exe),
+                "reason": None if edge_exe else "Microsoft Edge binary is not installed on this host.",
+                "executable_path": edge_exe,
+            }
+        )
+        return results
+
+    async def _get_or_launch_engine_browser(self, engine_key: str) -> Browser:
+        if engine_key == "chromium":
+            await self._start_impl()
+            assert self._browser is not None
+            return self._browser
+
+        existing = self._extra_browsers.get(engine_key)
+        if existing is not None and existing.is_connected():
+            return existing
+
+        if self._playwright is None:
+            self._playwright = await async_playwright().start()
+
+        launch_args: List[str] = []
+        if sys.platform != "win32" and engine_key in ("chromium", "msedge"):
+            launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
+
+        try:
+            if engine_key == "firefox":
+                exe = self._playwright.firefox.executable_path
+                if not exe or not os.path.exists(exe):
+                    raise BrowserCrashError(
+                        "Firefox Playwright binary is not installed. Run 'playwright install firefox'."
+                    )
+                browser = await self._playwright.firefox.launch(headless=self.headless)
+            elif engine_key == "webkit":
+                exe = self._playwright.webkit.executable_path
+                if not exe or not os.path.exists(exe):
+                    raise BrowserCrashError(
+                        "WebKit Playwright binary is not installed. Run 'playwright install webkit'."
+                    )
+                browser = await self._playwright.webkit.launch(headless=self.headless)
+            elif engine_key == "msedge":
+                browser = await self._playwright.chromium.launch(
+                    channel="msedge",
+                    headless=self.headless,
+                    args=launch_args,
+                )
+            else:
+                raise BrowserActionError(f"Unsupported browser engine '{engine_key}'.")
+        except BrowserEngineError:
+            raise
+        except PlaywrightError as exc:
+            raise BrowserCrashError(
+                f"Failed to launch {self._ENGINE_DISPLAY_NAMES.get(engine_key, engine_key)}: {exc}"
+            ) from exc
+
+        self._extra_browsers[engine_key] = browser
+        return browser
+
     async def create_session(
         self,
         headless: Optional[bool] = None,
         label: str = "Managed Chromium Session",
+        engine: str = "chromium",
     ) -> BrowserSessionHandle:
-        """Provision a new isolated BrowserContext + Page."""
-        return await self._run_pw(self._create_session_impl(headless=headless, label=label))
+        """Provision a new isolated BrowserContext + Page for the requested genuine engine."""
+        return await self._run_pw(
+            self._create_session_impl(headless=headless, label=label, engine=engine)
+        )
 
     async def _create_session_impl(
         self,
         headless: Optional[bool] = None,
         label: str = "Managed Chromium Session",
+        engine: str = "chromium",
     ) -> BrowserSessionHandle:
-        if headless is not None and headless != self.headless and self._browser is None:
+        engine_key = self._normalize_engine_name(engine)
+        if headless is not None and headless != self.headless and self._browser is None and not self._extra_browsers:
             self.headless = headless
-        await self._start_impl()
-        assert self._browser is not None
+        target_browser = await self._get_or_launch_engine_browser(engine_key)
 
         try:
-            context = await self._browser.new_context(
+            context = await target_browser.new_context(
                 viewport={"width": self.viewport_width, "height": self.viewport_height}
             )
             page = await context.new_page()
             page.set_default_navigation_timeout(self.navigation_timeout_ms)
             page.set_default_timeout(self.action_timeout_ms)
         except PlaywrightError as exc:
-            raise BrowserCrashError(f"Failed to create browser context: {exc}") from exc
+            raise BrowserCrashError(f"Failed to create {engine_key} browser context: {exc}") from exc
 
         session_id = f"sess-{uuid.uuid4().hex[:12]}"
         handle = BrowserSessionHandle(
             id=session_id,
             label=label,
-            engine="Chromium",
+            engine=self._ENGINE_DISPLAY_NAMES[engine_key],
             status="active",
             headless=self.headless,
             viewport=f"{self.viewport_width}x{self.viewport_height}",
@@ -523,7 +667,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             page_title="",
         )
         self._sessions[session_id] = handle
-        logger.info("Created browser session %s", session_id)
+        logger.info("Created %s browser session %s", handle.engine, session_id)
         return handle
 
     def has_session(self, session_id: str) -> bool:
@@ -639,6 +783,158 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         except PlaywrightError:
             summary["links"] = 0
         return summary
+
+    async def capture_screenshot(self, session_id: str) -> Dict[str, Any]:
+        return await self._run_pw(self._capture_screenshot_impl(session_id))
+
+    async def _capture_screenshot_impl(self, session_id: str) -> Dict[str, Any]:
+        handle = self.get_session(session_id)
+        if handle.page.is_closed():
+            handle.status = "terminated"
+            raise BrowserCrashError(f"Browser page for session '{session_id}' closed unexpectedly.")
+        try:
+            png_bytes = await handle.page.screenshot(type="png", timeout=10000)
+            await self._refresh_handle_metadata(handle)
+            return {
+                "session_id": session_id,
+                "image_base64": base64.b64encode(png_bytes).decode("ascii"),
+                "mime_type": "image/png",
+                "current_url": handle.current_url,
+                "page_title": handle.page_title,
+                "captured_at": datetime.now(timezone.utc),
+            }
+        except PlaywrightTimeoutError as exc:
+            raise BrowserActionError(
+                f"Screenshot timed out for session '{session_id}'.",
+                status_code=status.HTTP_504_GATEWAY_TIMEOUT,
+            ) from exc
+        except PlaywrightError as exc:
+            raise BrowserActionError(f"Screenshot failed for session '{session_id}': {exc}") from exc
+
+    async def run_cross_browser_check(
+        self,
+        url: str,
+        engines: List[str],
+        headless: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        return await self._run_pw(
+            self._run_cross_browser_check_impl(url=url, engines=engines, headless=headless)
+        )
+
+    async def _run_cross_browser_check_impl(
+        self,
+        url: str,
+        engines: List[str],
+        headless: Optional[bool] = None,
+    ) -> List[Dict[str, Any]]:
+        cleaned_url = url.strip()
+        if not re.match(r"^(?:https?|file)://", cleaned_url, re.IGNORECASE):
+            cleaned_url = f"https://{cleaned_url}"
+
+        availability = {
+            item["engine"]: item for item in await self._detect_browser_engines_impl()
+        }
+        results: List[Dict[str, Any]] = []
+
+        for raw_eng in engines:
+            t0 = time.perf_counter()
+            try:
+                eng_key = self._normalize_engine_name(raw_eng)
+            except BrowserActionError as exc:
+                results.append(
+                    {
+                        "engine": str(raw_eng),
+                        "display_name": str(raw_eng),
+                        "status": "unavailable",
+                        "duration_ms": int((time.perf_counter() - t0) * 1000),
+                        "verified": False,
+                        "error": exc.message,
+                    }
+                )
+                continue
+
+            info = availability.get(eng_key, {})
+            display_name = info.get("display_name") or self._ENGINE_DISPLAY_NAMES[eng_key]
+            if not info.get("available"):
+                results.append(
+                    {
+                        "engine": eng_key,
+                        "display_name": display_name,
+                        "status": "unavailable",
+                        "duration_ms": int((time.perf_counter() - t0) * 1000),
+                        "verified": False,
+                        "error": info.get("reason") or f"{display_name} is not available on this host.",
+                    }
+                )
+                continue
+
+            handle: Optional[BrowserSessionHandle] = None
+            try:
+                handle = await self._create_session_impl(
+                    headless=headless,
+                    label=f"Cross-Browser {display_name}",
+                    engine=eng_key,
+                )
+                await handle.page.goto(
+                    cleaned_url,
+                    wait_until="domcontentloaded",
+                    timeout=min(self.navigation_timeout_ms, 20000),
+                )
+                extracted = await handle.page.evaluate(
+                    """() => {
+                        const h1 = document.querySelector('h1');
+                        const bodyText = (document.body ? document.body.innerText : '').trim().replace(/\\s+/g, ' ');
+                        return {
+                            title: (document.title || '').trim(),
+                            heading: h1 ? (h1.innerText || '').trim().slice(0, 140) : '',
+                            textSnippet: bodyText.slice(0, 240),
+                            linksCount: document.querySelectorAll('a[href]').length,
+                            finalUrl: window.location.href,
+                        };
+                    }"""
+                )
+                title = (extracted.get("title") or "").strip()
+                snippet = (extracted.get("textSnippet") or "").strip()
+                verified = bool(title or snippet)
+                if not verified:
+                    raise BrowserActionError(
+                        f"{display_name} loaded '{cleaned_url}' but returned empty title and body."
+                    )
+                results.append(
+                    {
+                        "engine": eng_key,
+                        "display_name": display_name,
+                        "status": "passed",
+                        "final_url": extracted.get("finalUrl") or handle.page.url,
+                        "page_title": title,
+                        "heading": extracted.get("heading") or None,
+                        "text_snippet": snippet,
+                        "links_count": int(extracted.get("linksCount") or 0),
+                        "duration_ms": int((time.perf_counter() - t0) * 1000),
+                        "verified": True,
+                        "error": None,
+                    }
+                )
+            except Exception as exc:
+                results.append(
+                    {
+                        "engine": eng_key,
+                        "display_name": display_name,
+                        "status": "failed",
+                        "final_url": handle.page.url if handle and not handle.page.is_closed() else None,
+                        "duration_ms": int((time.perf_counter() - t0) * 1000),
+                        "verified": False,
+                        "error": getattr(exc, "message", None) or str(exc),
+                    }
+                )
+            finally:
+                if handle is not None:
+                    try:
+                        await self._close_session_impl(handle.id)
+                    except Exception:
+                        pass
+
+        return results
 
     async def _resolve_locator(
         self,

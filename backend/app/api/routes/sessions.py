@@ -9,9 +9,14 @@ from app.core.exceptions import AppError, NotFoundError
 from app.db.session import get_db
 from app.models.browser_session import BrowserSession
 from app.schemas.session import (
+    BrowserEngineInfoResponse,
     BrowserSessionCreate,
     BrowserSessionNavigateRequest,
     BrowserSessionResponse,
+    BrowserSessionScreenshotResponse,
+    CrossBrowserCheckRequest,
+    CrossBrowserCheckResponse,
+    CrossBrowserEngineResult,
 )
 from app.services.browser_engine import (
     BrowserEngineError,
@@ -84,15 +89,46 @@ async def list_sessions(
     return [_to_response(r) for r in records]
 
 
+@router.get("/engines", response_model=List[BrowserEngineInfoResponse])
+async def list_browser_engines(
+    engine: PlaywrightBrowserEngine = Depends(get_browser_engine),
+) -> List[BrowserEngineInfoResponse]:
+    """Detect available genuine Playwright browser engines on this host."""
+    items = await engine.detect_browser_engines()
+    return [BrowserEngineInfoResponse(**item) for item in items]
+
+
+@router.post("/cross-browser-check", response_model=CrossBrowserCheckResponse)
+async def run_cross_browser_check(
+    payload: CrossBrowserCheckRequest,
+    engine: PlaywrightBrowserEngine = Depends(get_browser_engine),
+) -> CrossBrowserCheckResponse:
+    """Launch each requested genuine browser engine, navigate, extract, verify, and close."""
+    results = await engine.run_cross_browser_check(
+        url=payload.url,
+        engines=payload.engines,
+        headless=payload.headless,
+    )
+    return CrossBrowserCheckResponse(
+        url=payload.url,
+        results=[CrossBrowserEngineResult(**r) for r in results],
+        checked_at=datetime.now(timezone.utc),
+    )
+
+
 @router.post("", response_model=BrowserSessionResponse, status_code=status.HTTP_201_CREATED)
 async def start_session(
     payload: BrowserSessionCreate | None = None,
     db: Session = Depends(get_db),
     engine: PlaywrightBrowserEngine = Depends(get_browser_engine),
 ) -> BrowserSessionResponse:
-    """Start a real Playwright Chromium browser session and persist it."""
+    """Start a real Playwright browser session using the requested engine and persist it."""
     req = payload or BrowserSessionCreate()
-    handle = await engine.create_session(headless=req.headless, label=req.label)
+    handle = await engine.create_session(
+        headless=req.headless,
+        label=req.label,
+        engine=req.engine,
+    )
 
     record = BrowserSession(
         id=handle.id,
@@ -240,3 +276,33 @@ async def stop_session(
     db.commit()
     db.refresh(record)
     return _to_response(record)
+
+
+@router.post("/{session_id}/screenshot", response_model=BrowserSessionScreenshotResponse)
+async def capture_session_screenshot(
+    session_id: str,
+    db: Session = Depends(get_db),
+    engine: PlaywrightBrowserEngine = Depends(get_browser_engine),
+) -> BrowserSessionScreenshotResponse:
+    """Capture a real PNG screenshot from an active Playwright browser session."""
+    record = db.get(BrowserSession, session_id)
+    if record is None:
+        raise NotFoundError("BrowserSession", session_id)
+
+    try:
+        shot = await engine.capture_screenshot(session_id)
+    except BrowserSessionNotFoundError as exc:
+        if record.status in ("active", "paused"):
+            record.status = "terminated"
+            record.last_heartbeat = datetime.now(timezone.utc)
+            db.commit()
+        raise AppError(
+            f"Browser session '{session_id}' is not active; start a new session.",
+            status.HTTP_409_CONFLICT,
+        ) from exc
+
+    record.current_url = shot["current_url"]
+    record.page_title = shot["page_title"]
+    record.last_heartbeat = shot["captured_at"]
+    db.commit()
+    return BrowserSessionScreenshotResponse(**shot)

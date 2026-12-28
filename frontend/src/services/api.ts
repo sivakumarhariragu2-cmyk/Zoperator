@@ -1,7 +1,10 @@
 import type {
   AuthTokenResponse,
   AuthUser,
+  BrowserEngineInfo,
   BrowserSession,
+  BrowserSessionScreenshot,
+  CrossBrowserCheckResponse,
   CrossWebsiteCompareInput,
   CrossWebsiteCompareResponse,
   DocumentAnalysisMode,
@@ -391,26 +394,48 @@ export class ZOperatorApiClient {
   }
 
   public async listSessions(): Promise<BrowserSession[]> {
-    return this.request<BrowserSession[]>('/api/sessions');
+    return this.request<BrowserSession[]>('/api/sessions', { method: 'GET' }, 20000);
+  }
+
+  public async getBrowserEngines(): Promise<BrowserEngineInfo[]> {
+    return this.request<BrowserEngineInfo[]>('/api/sessions/engines', { method: 'GET' }, 15000);
+  }
+
+  public async runCrossBrowserCheck(payload: {
+    url: string;
+    engines: string[];
+    headless?: boolean;
+  }): Promise<CrossBrowserCheckResponse> {
+    return this.request<CrossBrowserCheckResponse>(
+      '/api/sessions/cross-browser-check',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+      90000
+    );
   }
 
   public async startSession(
     label = 'Managed Chromium Session',
-    headless?: boolean
+    headless?: boolean,
+    engine = 'chromium'
   ): Promise<BrowserSession> {
     return this.request<BrowserSession>(
       '/api/sessions',
       {
         method: 'POST',
-        body: JSON.stringify({ label, headless }),
+        body: JSON.stringify({ label, headless, engine }),
       },
-      20000
+      25000
     );
   }
 
   public async inspectSession(sessionId: string): Promise<BrowserSession> {
     return this.request<BrowserSession>(
-      `/api/sessions/${encodeURIComponent(sessionId)}`
+      `/api/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'GET' },
+      20000
     );
   }
 
@@ -433,10 +458,19 @@ export class ZOperatorApiClient {
     );
   }
 
+  public async screenshotSession(sessionId: string): Promise<BrowserSessionScreenshot> {
+    return this.request<BrowserSessionScreenshot>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/screenshot`,
+      { method: 'POST' },
+      20000
+    );
+  }
+
   public async stopSession(sessionId: string): Promise<BrowserSession> {
     return this.request<BrowserSession>(
       `/api/sessions/${encodeURIComponent(sessionId)}/stop`,
-      { method: 'POST' }
+      { method: 'POST' },
+      20000
     );
   }
 

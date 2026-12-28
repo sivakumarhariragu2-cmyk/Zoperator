@@ -516,3 +516,40 @@ export interface GeneratedFileItem {
   storageStatus: string;
   createdAt: string;
 }
+
+export interface BrowserEngineInfo {
+  engine: string;
+  displayName: string;
+  available: boolean;
+  reason?: string | null;
+  executablePath?: string | null;
+}
+
+export interface BrowserSessionScreenshot {
+  sessionId: string;
+  imageBase64: string;
+  mimeType: string;
+  currentUrl: string;
+  pageTitle: string;
+  capturedAt: string;
+}
+
+export interface CrossBrowserEngineResult {
+  engine: string;
+  displayName: string;
+  status: 'passed' | 'failed' | 'unavailable';
+  finalUrl?: string | null;
+  pageTitle?: string | null;
+  heading?: string | null;
+  textSnippet?: string | null;
+  linksCount?: number | null;
+  durationMs: number;
+  verified: boolean;
+  error?: string | null;
+}
+
+export interface CrossBrowserCheckResponse {
+  url: string;
+  results: CrossBrowserEngineResult[];
+  checkedAt: string;
+}
