@@ -8,7 +8,7 @@ from app.schemas.extraction import StructuredExtractionResult
 from app.schemas.plan import TaskExecutionPlan
 
 ExecutionMode = Literal["autonomous", "supervised", "verify-only", "cross_website"]
-BrowserEngineChoice = Literal["playwright", "browser_use"]
+BrowserEngineChoice = Literal["playwright", "browser_use", "chrome_extension"]
 TaskStatus = Literal[
     "queued",
     "planning",

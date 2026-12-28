@@ -165,6 +165,7 @@ async def create_task(
         message=log_msg,
         metadata_json={
             "mode": task.mode,
+            "browser_engine": task.browser_engine,
             "headless": task.headless,
             "parent_task_id": task.parent_task_id,
         },

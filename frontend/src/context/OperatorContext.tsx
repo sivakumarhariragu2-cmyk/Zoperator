@@ -21,6 +21,8 @@ import type {
   BrowserSessionDomSummary,
   BrowserSessionScreenshot,
   ExecutionMode,
+  ExtensionPairStart,
+  ExtensionStatus,
   GeneratedFileItem,
   GmailStatus,
   NavSection,
@@ -180,6 +182,10 @@ interface OperatorContextValue {
   refreshGmailStatus: () => Promise<void>;
   connectGmail: () => Promise<void>;
   disconnectGmail: () => Promise<void>;
+  extensionStatus: ExtensionStatus;
+  refreshExtensionStatus: () => Promise<void>;
+  startExtensionPairing: () => Promise<ExtensionPairStart | null>;
+  disconnectExtension: () => Promise<void>;
 }
 
 const OperatorContext = createContext<OperatorContextValue | undefined>(undefined);
@@ -224,6 +230,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     message: null,
   });
   const [gmailBusy, setGmailBusy] = useState(false);
+  const [extensionStatus, setExtensionStatus] = useState<ExtensionStatus>({ connected: false });
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authLoading, setAuthLoading] = useState(false);
   const [generatedFiles, setGeneratedFiles] = useState<GeneratedFileItem[]>([]);
@@ -488,7 +495,58 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     [pushToast]
   );
 
+  const refreshExtensionStatus = useCallback(async () => {
+    try {
+      const ext = await apiClient.getExtensionStatus();
+      if (mountedRef.current) setExtensionStatus(ext);
+    } catch {
+      // ignore transient status errors
+    }
+  }, []);
+
+  const startExtensionPairing = useCallback(async (): Promise<ExtensionPairStart | null> => {
+    if (systemHealth.status !== 'connected') {
+      pushToast({
+        title: 'Backend Offline',
+        description: 'Connect the FastAPI backend before pairing Chrome Extension.',
+        tone: 'amber',
+      });
+      return null;
+    }
+    try {
+      const res = await apiClient.startExtensionPairing();
+      return res;
+    } catch (err) {
+      pushToast({
+        title: 'Pairing Failed',
+        description: extractErrorMessage(err, 'Unable to generate pairing code'),
+        tone: 'rose',
+      });
+      return null;
+    }
+  }, [pushToast, systemHealth.status]);
+
+  const disconnectExtension = useCallback(async () => {
+    try {
+      const res = await apiClient.disconnectExtension();
+      setExtensionStatus(res);
+      pushToast({ title: 'Chrome Extension Disconnected', tone: 'neutral' });
+    } catch (err) {
+      pushToast({
+        title: 'Disconnect Failed',
+        description: extractErrorMessage(err, 'Unable to disconnect Chrome Extension'),
+        tone: 'rose',
+      });
+    }
+  }, [pushToast]);
+
   const refreshData = useCallback(async () => {
+    void apiClient
+      .getExtensionStatus()
+      .then((remoteExt) => {
+        if (mountedRef.current) setExtensionStatus(remoteExt);
+      })
+      .catch(() => null);
     const [remoteTasks, remoteWorkflows, remoteSessions] = await Promise.all([
       apiClient.listTasks().catch(() => null),
       apiClient.listWorkflows().catch(() => null),
@@ -880,6 +938,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       runPreviewSimulation(trimmed, chosenMode);
     },
     [
+      browserEngine,
       executionMode,
       pushToast,
       refreshConnection,
@@ -1386,6 +1445,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [
+      browserEngine,
       executionMode,
       pushToast,
       setWorkflowBusy,
@@ -1712,6 +1772,10 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       refreshGmailStatus,
       connectGmail,
       disconnectGmail,
+      extensionStatus,
+      refreshExtensionStatus,
+      startExtensionPairing,
+      disconnectExtension,
       authUser,
       authLoading,
       loginUser,
@@ -1738,6 +1802,10 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       logoutUser,
       refreshGeneratedFiles,
       registerUser,
+      extensionStatus,
+      refreshExtensionStatus,
+      startExtensionPairing,
+      disconnectExtension,
       executionMode,
       browserEngine,
       systemHealth,
@@ -1787,6 +1855,10 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       refreshGmailStatus,
       connectGmail,
       disconnectGmail,
+      extensionStatus,
+      refreshExtensionStatus,
+      startExtensionPairing,
+      disconnectExtension,
     ]
   );
 

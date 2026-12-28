@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useRef, useState } from 'react';
 import { motion } from 'framer-motion';
 import {
   Activity,
@@ -32,6 +32,10 @@ export const DashboardView: React.FC = () => {
     setExecutionMode,
     browserEngine,
     setBrowserEngine,
+    extensionStatus,
+    refreshExtensionStatus,
+    startExtensionPairing,
+    disconnectExtension,
     startTask,
     approveTask,
     cancelTask,
@@ -85,6 +89,8 @@ export const DashboardView: React.FC = () => {
       : null;
 
   const isBackendConnected = systemHealth.status === 'connected';
+  const [pairingCode, setPairingCode] = useState<string | null>(null);
+  const [pairingBusy, setPairingBusy] = useState(false);
   const savedWorkflows = workflows.filter((wf) => !wf.isPreview);
   const primarySession = sessions.find((s) => !s.isPreview) ?? (isBackendConnected ? null : sessions[0] ?? null);
   const hasRealSession = Boolean(primarySession && !primarySession.isPreview);
@@ -238,6 +244,7 @@ export const DashboardView: React.FC = () => {
                       [
                         { id: 'playwright', label: 'Playwright (Default)' },
                         { id: 'browser_use', label: 'Browser Use (Autonomous)' },
+                        { id: 'chrome_extension', label: 'Chrome Extension' },
                       ] as { id: BrowserEngineChoice; label: string }[]
                     ).map((eng) => (
                       <button
@@ -273,6 +280,61 @@ export const DashboardView: React.FC = () => {
                 </button>
               </div>
             </div>
+            {executionMode === 'autonomous' && browserEngine === 'chrome_extension' && (
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/[0.08] bg-white/[0.02] px-3 py-2 text-xs">
+                <div className="flex flex-wrap items-center gap-2">
+                  <StatusBadge
+                    label={extensionStatus.connected ? 'EXTENSION CONNECTED' : 'EXTENSION DISCONNECTED'}
+                    tone={extensionStatus.connected ? 'emerald' : 'amber'}
+                  />
+                  {extensionStatus.connected && extensionStatus.activeTabUrl && (
+                    <span className="max-w-[260px] truncate font-mono text-[11px] text-zinc-400">
+                      Tab: {extensionStatus.activeTabUrl}
+                    </span>
+                  )}
+                  {pairingCode && !extensionStatus.connected && (
+                    <span className="rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-0.5 font-mono text-xs font-bold tracking-wider text-emerald-200">
+                      Code: {pairingCode}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void refreshExtensionStatus()}
+                    className="rounded-lg border border-white/10 px-2.5 py-1 text-[11px] text-zinc-300 hover:bg-white/[0.05]"
+                  >
+                    Refresh
+                  </button>
+                  {extensionStatus.connected ? (
+                    <button
+                      type="button"
+                      onClick={() => void disconnectExtension()}
+                      className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/20"
+                    >
+                      Disconnect
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={pairingBusy}
+                      onClick={async () => {
+                        setPairingBusy(true);
+                        try {
+                          const res = await startExtensionPairing();
+                          if (res) setPairingCode(res.pairingCode);
+                        } finally {
+                          setPairingBusy(false);
+                        }
+                      }}
+                      className="rounded-lg bg-emerald-500 px-2.5 py-1 text-[11px] font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+                    >
+                      {pairingBusy ? 'Generating…' : 'Generate Pairing Code'}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </form>
 

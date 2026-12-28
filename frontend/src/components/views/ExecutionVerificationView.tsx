@@ -378,6 +378,12 @@ export const ExecutionVerificationView: React.FC = () => {
                 </div>
               </div>
 
+              {activeTask.browserEngine === 'chrome_extension' && (
+                <div className="rounded-xl border border-amber-400/25 bg-amber-400/[0.05] px-3.5 py-2.5 text-xs text-amber-100">
+                  Log in directly inside your active Chrome tab. Z-Operator checks authentication status every 3 seconds and will resume this task automatically once signed in.
+                </div>
+              )}
+
               {activeTask.sessionId && (
                 <div className="rounded-xl border border-white/10 bg-black/40 p-3 space-y-3">
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">

@@ -478,3 +478,92 @@ def test_gmail_gemini_failure_surfaces_error_never_raw_prompt(
         assert "retry" in (failed["errorMessage"] or "").lower()
     finally:
         fastapi_app.dependency_overrides.pop(get_task_orchestrator, None)
+
+
+def test_gmail_production_redirect_uri_and_vercel_callback_redirect(
+    client: TestClient, tmp_path: Path
+) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    token_redirect_uris: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == "https://oauth2.googleapis.com/token":
+            body = request.content.decode("utf-8")
+            parsed = parse_qs(body)
+            token_redirect_uris.extend(parsed.get("redirect_uri", []))
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "prod-access",
+                    "refresh_token": "prod-refresh",
+                    "expires_in": 3600,
+                    "scope": " ".join(GMAIL_SCOPES),
+                },
+            )
+        if str(request.url) == "https://www.googleapis.com/oauth2/v2/userinfo":
+            return httpx.Response(200, json={"email": "prod@example.com"})
+        return httpx.Response(404)
+
+    mock_http = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    # 1. Explicit production GOOGLE_OAUTH_REDIRECT_URI & GMAIL_FRONTEND_REDIRECT_URL
+    prod_settings = _make_settings(tmp_path)
+    prod_settings.google_oauth_redirect_uri = (
+        "https://zoperator-backend.onrender.com/api/integrations/gmail/callback"
+    )
+    prod_settings.gmail_frontend_redirect_url = "https://zoperator.vercel.app"
+
+    gmail_svc = GmailService(settings=prod_settings, http_client=mock_http)
+    fastapi_app.dependency_overrides[route_get_gmail_service] = lambda: gmail_svc
+    try:
+        conn = client.post("/api/integrations/gmail/connect")
+        assert conn.status_code == 200
+        auth_url = conn.json()["auth_url"]
+        qs = parse_qs(urlparse(auth_url).query)
+        assert qs["redirect_uri"] == [
+            "https://zoperator-backend.onrender.com/api/integrations/gmail/callback"
+        ]
+
+        cb = client.get(
+            "/api/integrations/gmail/callback",
+            params={"code": "code-1", "state": conn.json()["state"]},
+            follow_redirects=False,
+        )
+        assert cb.status_code in (302, 307)
+        assert cb.headers["location"].startswith("https://zoperator.vercel.app/?gmail=connected")
+        assert token_redirect_uris == [
+            "https://zoperator-backend.onrender.com/api/integrations/gmail/callback"
+        ]
+    finally:
+        fastapi_app.dependency_overrides.pop(route_get_gmail_service, None)
+
+    # 2. Localhost default settings on Render proxy headers + Vercel Origin still resolve production URLs
+    token_redirect_uris.clear()
+    fallback_settings = _make_settings(tmp_path / "fb")
+    gmail_svc2 = GmailService(settings=fallback_settings, http_client=mock_http)
+    fastapi_app.dependency_overrides[route_get_gmail_service] = lambda: gmail_svc2
+    try:
+        conn2 = client.post(
+            "/api/integrations/gmail/connect",
+            headers={
+                "x-forwarded-proto": "https",
+                "x-forwarded-host": "zoperator-backend.onrender.com",
+                "origin": "https://zoperator.vercel.app",
+            },
+        )
+        assert conn2.status_code == 200
+        qs2 = parse_qs(urlparse(conn2.json()["auth_url"]).query)
+        assert qs2["redirect_uri"] == [
+            "https://zoperator-backend.onrender.com/api/integrations/gmail/callback"
+        ]
+
+        cb2 = client.get(
+            "/api/integrations/gmail/callback",
+            params={"code": "code-2", "state": conn2.json()["state"]},
+            follow_redirects=False,
+        )
+        assert cb2.status_code in (302, 307)
+        assert cb2.headers["location"].startswith("https://zoperator.vercel.app/?gmail=connected")
+    finally:
+        fastapi_app.dependency_overrides.pop(route_get_gmail_service, None)

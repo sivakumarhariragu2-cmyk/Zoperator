@@ -309,13 +309,24 @@ class BrowserUseEngine:
                     if dom_hrefs and url not in dom_hrefs:
                         rejected.append({"name": title, "url": url, "reason": "url_not_in_actual_dom_hrefs"})
                         continue
-                dedup_key = url if (url and url != "NOT FOUND") else title
+                rec_subtype = str(item.get("record_type") or "generic").strip()
+                dedup_key = (
+                    rec_subtype,
+                    url if (url and url != "NOT FOUND") else title,
+                    title,
+                )
                 if dedup_key in seen_keys:
                     rejected.append({"name": title, "url": url, "reason": "duplicate_record"})
                     continue
                 seen_keys.add(dedup_key)
+                extra_fields = {
+                    k: v
+                    for k, v in item.items()
+                    if k not in ("title", "price", "url", "description", "url_verified_in_dom")
+                }
                 verified.append(
                     {
+                        **extra_fields,
                         "title": title,
                         "price": str(item.get("price") or "").strip() or "NOT FOUND",
                         "url": url or "NOT FOUND",

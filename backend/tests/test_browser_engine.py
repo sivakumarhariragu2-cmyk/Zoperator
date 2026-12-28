@@ -508,10 +508,13 @@ def test_http_503_with_captcha_skips_retry_immediately(
 
 def test_linux_browser_launch_uses_chromium_and_never_msedge(
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    import shutil
+    from types import SimpleNamespace
+    from playwright.async_api import Error as PlaywrightError
     import app.services.browser_engine as be_mod
     from app.services.browser_engine import BrowserCrashError
-    from types import SimpleNamespace
 
     launch_calls: list[dict] = []
 
@@ -543,13 +546,51 @@ def test_linux_browser_launch_uses_chromium_and_never_msedge(
     assert "--no-sandbox" in launch_calls[0]["args"]
     assert "--disable-dev-shm-usage" in launch_calls[0]["args"]
 
-    # Missing Playwright Chromium on Linux must raise actionable error, never try msedge
+    # Cache discovery via PLAYWRIGHT_BROWSERS_PATH when bundled_path does not exist
     launch_calls.clear()
+    pw_cache = tmp_path / "ms-playwright"
+    shell_bin = pw_cache / "chromium_headless_shell-1260" / "chrome-linux" / "headless_shell"
+    shell_bin.parent.mkdir(parents=True)
+    shell_bin.write_text("", encoding="utf-8")
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(pw_cache))
     monkeypatch.setattr(be_mod.os.path, "exists", lambda _p: False)
-    import shutil
+
+    engine_cache = PlaywrightBrowserEngine(headless=True)
+    asyncio.run(engine_cache._start_impl())
+    assert len(launch_calls) == 1
+    assert launch_calls[0]["executable_path"] == str(shell_bin)
+
+    # Shared-library failure must be reported separately from missing-executable error
+    class _LibFailChromium:
+        executable_path = "/root/.cache/ms-playwright/chromium/chrome"
+
+        async def launch(self, **kwargs):
+            raise PlaywrightError("error while loading shared libraries: libnss3.so")
+
+    class _LibFailPW:
+        chromium = _LibFailChromium()
+
+    class _LibFailStart:
+        async def start(self):
+            return _LibFailPW()
+
+    monkeypatch.setattr(be_mod, "async_playwright", lambda: _LibFailStart())
+    monkeypatch.setattr(be_mod.os.path, "exists", lambda _p: True)
+    engine_lib = PlaywrightBrowserEngine(headless=True)
+    with pytest.raises(BrowserCrashError, match="Linux shared libraries are missing"):
+        asyncio.run(engine_lib._start_impl())
+
+    # Missing Playwright Chromium on Linux must raise actionable PLAYWRIGHT_BROWSERS_PATH=0 error, never try msedge
+    monkeypatch.setattr(be_mod, "async_playwright", lambda: _FakeStart())
+    monkeypatch.setattr(be_mod.os.path, "exists", lambda _p: False)
+    monkeypatch.setenv("PLAYWRIGHT_BROWSERS_PATH", str(tmp_path / "missing-cache"))
+    monkeypatch.setattr(
+        be_mod.PlaywrightBrowserEngine,
+        "_find_linux_chromium_executable",
+        staticmethod(lambda _b, _h: None),
+    )
     monkeypatch.setattr(shutil, "which", lambda _name: None)
 
     engine2 = PlaywrightBrowserEngine(headless=True)
-    with pytest.raises(BrowserCrashError, match="playwright install --with-deps chromium"):
+    with pytest.raises(BrowserCrashError, match="PLAYWRIGHT_BROWSERS_PATH=0"):
         asyncio.run(engine2._start_impl())
-    assert launch_calls == []

@@ -4,6 +4,7 @@ from app.api.routes import (
     auth,
     cross_website,
     documents,
+    extension,
     generated_files,
     gmail,
     health,
@@ -22,3 +23,4 @@ api_router.include_router(gmail.router)
 api_router.include_router(documents.router)
 api_router.include_router(generated_files.router)
 api_router.include_router(cross_website.router)
+api_router.include_router(extension.router)

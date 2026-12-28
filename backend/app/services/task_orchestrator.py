@@ -32,10 +32,17 @@ from app.services.browser_engine import (
     BrowserTimeoutError,
     PlaywrightBrowserEngine,
     StepExecutionResult,
+    requires_human_approval,
 )
 from app.services.browser_use_engine import (
     BrowserUseEngine,
     BrowserUseUnavailableError,
+)
+from app.services.extension_bridge import (
+    ALLOWED_EXTENSION_ACTIONS,
+    ExtensionBridge,
+    ExtensionError,
+    get_extension_bridge,
 )
 from app.services.dom_intelligence import deduplicate_records, parse_requested_count
 from app.services.excel_engine import (
@@ -286,10 +293,12 @@ class TaskOrchestrator:
         form_engine: Optional[UniversalFormEngine] = None,
         gmail_service: Optional[GmailService] = None,
         browser_use_engine: Optional[BrowserUseEngine] = None,
+        extension_bridge: Optional[ExtensionBridge] = None,
     ) -> None:
         self.ai_router = ai_router
         self.browser_engine = browser_engine
         self.browser_use_engine = browser_use_engine or BrowserUseEngine()
+        self.extension_bridge = extension_bridge or get_extension_bridge()
         self.excel_engine = excel_engine or get_excel_engine()
         self.form_engine = form_engine or UniversalFormEngine()
         self.gmail_service = gmail_service or get_gmail_service()
@@ -570,6 +579,34 @@ class TaskOrchestrator:
                 handled_task = await self._run_browser_use_task(db, task)
                 if handled_task is not None:
                     return handled_task
+
+            if (
+                (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension"
+                and not _is_gmail_task(task.prompt)
+                and not _is_form_task(task.prompt, task.target_url)
+                and not any(
+                    kw in (task.prompt or "").lower()
+                    for kw in ("excel", "spreadsheet", "workbook", ".xlsx")
+                )
+            ):
+                return await self._run_chrome_extension_task(
+                    db,
+                    task,
+                    approved_steps=approved_steps,
+                    start_from_step=start_from_step,
+                )
+
+        if (
+            start_from_step > 1
+            and (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension"
+            and task.mode == "autonomous"
+        ):
+            return await self._run_chrome_extension_task(
+                db,
+                task,
+                approved_steps=approved_steps,
+                start_from_step=start_from_step,
+            )
 
         if task.plan_json is None:
             task = await self.plan_task(db, task)
@@ -2151,6 +2188,297 @@ class TaskOrchestrator:
         db.refresh(task)
         return task
 
+    async def _run_chrome_extension_task(
+        self,
+        db: Session,
+        task: Task,
+        approved_steps: Optional[Set[int]] = None,
+        start_from_step: int = 1,
+    ) -> Task:
+        """
+        Execute an autonomous browser task inside the user's paired Chrome Extension
+        session, enforcing allowlisted actions, human approval gates, URL verification,
+        and login pause/resume on the same Chrome tab.
+        """
+        ext = self.extension_bridge.get_active_extension(user_id=task.user_id)
+        if ext is None:
+            msg = (
+                "Chrome Extension is not connected. Open the Z-Operator Chrome Extension "
+                "popup in Chrome and pair it with a pairing code first."
+            )
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = msg
+            self._add_log(db, task.id, "ERROR", "chrome_extension", msg)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        if task.plan_json is None:
+            if not task.target_url and ext.active_tab_url and ext.active_tab_url.startswith(("http://", "https://")):
+                task.target_url = ext.active_tab_url
+            task = await self.plan_task(db, task)
+            if task.status in ("failed", "cancelled", "paused") or task.plan_json is None:
+                return task
+
+        plan = TaskExecutionPlan.model_validate(task.plan_json)
+        approved: Set[int] = set(task.approved_steps_json or [])
+        if approved_steps:
+            approved.update(approved_steps)
+        task.approved_steps_json = sorted(approved)
+
+        task.status = "running"
+        task.started_at = task.started_at or datetime.now(timezone.utc)
+        task.pending_approval_step = None
+        task.error_message = None
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "chrome_extension",
+            f"Executing via paired Chrome Extension '{ext.extension_id}' from step {start_from_step}.",
+            {"extension_id": ext.extension_id, "active_tab_url": ext.active_tab_url},
+        )
+        db.commit()
+
+        started_perf = time.perf_counter()
+        steps_to_run = [s for s in plan.ordered_steps if s.step_number >= start_from_step]
+        extracted_records: List[Dict[str, Any]] = list(task.extracted_data_json or [])
+        structured_result: Optional[StructuredExtractionResult] = None
+        last_url = task.target_url or ext.active_tab_url or ""
+
+        for planned_step in steps_to_run:
+            db.refresh(task)
+            if task.status == "cancelled":
+                return task
+
+            step_by_index = {s.step_index: s for s in task.steps}
+            db_step = step_by_index.get(planned_step.step_number)
+
+            # Sensitive action approval gate (purchases, payments, credentials, etc.)
+            approval_reason = requires_human_approval(planned_step)
+            if approval_reason and planned_step.step_number not in approved:
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                if db_step is not None:
+                    db_step.status = "awaiting_approval"
+                    db_step.note = approval_reason
+                task.status = "awaiting_approval"
+                task.pending_approval_step = planned_step.step_number
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                task.error_message = approval_reason
+                self._add_log(
+                    db,
+                    task.id,
+                    "WARNING",
+                    "approval_gate",
+                    approval_reason,
+                    {"step_number": planned_step.step_number, "engine": "chrome_extension"},
+                )
+                db.commit()
+                db.refresh(task)
+                return task
+
+            action_name = planned_step.action_type.strip().lower()
+            if action_name not in ALLOWED_EXTENSION_ACTIONS:
+                msg = f"Action '{action_name}' is not allowed in Chrome Extension mode."
+                if db_step is not None:
+                    db_step.status = "failed"
+                    db_step.note = msg
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.error_message = msg
+                self._add_log(db, task.id, "ERROR", "chrome_extension", msg)
+                db.commit()
+                db.refresh(task)
+                return task
+
+            if db_step is not None:
+                db_step.status = "running"
+            task_id_val = task.id
+            task_user_id = task.user_id
+            db.commit()
+            release_db_session(db)
+
+            dispatch_value = planned_step.input_value
+            if action_name == "wait":
+                raw_wait = str(planned_step.input_value or planned_step.target_description or "").strip().lower()
+                ms_m = re.match(r"^(\d+(?:\.\d+)?)\s*ms$", raw_wait)
+                sec_m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:s|sec|secs|second|seconds)?$", raw_wait)
+                if ms_m:
+                    clamped_ms = max(250, min(int(float(ms_m.group(1))), 15000))
+                    dispatch_value = f"{clamped_ms}ms"
+                elif sec_m:
+                    n = float(sec_m.group(1))
+                    clamped_ms = max(250, min(int(n if n >= 100 else n * 1000), 15000))
+                    dispatch_value = f"{clamped_ms}ms"
+
+            try:
+                ext_res = await self.extension_bridge.dispatch_command(
+                    task_id=task_id_val,
+                    step_number=planned_step.step_number,
+                    action=action_name,
+                    target=planned_step.target_description,
+                    value=dispatch_value,
+                    expected_outcome=planned_step.expected_outcome,
+                    user_id=task_user_id,
+                    timeout_seconds=45.0,
+                )
+            except ExtensionError as exc:
+                task = self._reattach_task(db, task)
+                step_by_index = {s.step_index: s for s in task.steps}
+                db_step = step_by_index.get(planned_step.step_number)
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                if db_step is not None:
+                    db_step.status = "failed"
+                    db_step.duration_ms = elapsed
+                    db_step.note = exc.message
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                task.error_message = exc.message
+                task.verifications_json = self._build_verifications(
+                    plan, task.steps, passed=False, failure_reason=exc.message
+                )
+                self._add_log(db, task.id, "ERROR", "chrome_extension", exc.message)
+                db.commit()
+                db.refresh(task)
+                return task
+
+            task = self._reattach_task(db, task)
+            step_by_index = {s.step_index: s for s in task.steps}
+            db_step = step_by_index.get(planned_step.step_number)
+            if ext_res.current_url:
+                last_url = ext_res.current_url
+                if not task.target_url:
+                    task.target_url = ext_res.current_url
+
+            if ext_res.status == "login_required":
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                has_next_step = any(
+                    s.step_number > planned_step.step_number for s in plan.ordered_steps
+                )
+                resume_step = (
+                    planned_step.step_number + 1
+                    if action_name == "navigate" and has_next_step
+                    else planned_step.step_number
+                )
+                reason = (
+                    ext_res.login_reason
+                    or f"Login Required: please sign in directly in your Chrome tab at '{last_url}'."
+                )
+                if db_step is not None:
+                    db_step.status = (
+                        "completed" if action_name == "navigate" and has_next_step else "login_required"
+                    )
+                    db_step.note = reason
+                task.status = "login_required"
+                task.pending_approval_step = resume_step
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                base_sr = dict(task.structured_results_json or {})
+                base_sr["login_context"] = {
+                    "login_url": last_url,
+                    "resume_step": resume_step,
+                    "reason": reason,
+                    "engine": "chrome_extension",
+                }
+                task.structured_results_json = base_sr
+                task.error_message = reason
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "auth_gate",
+                    reason,
+                    {"engine": "chrome_extension", "resume_step": resume_step, "url": last_url},
+                )
+                db.commit()
+                db.refresh(task)
+                return task
+
+            if ext_res.status in ("blocked", "failed"):
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                err_msg = ext_res.error_message or f"Chrome Extension step {planned_step.step_number} failed."
+                if db_step is not None:
+                    db_step.status = "failed"
+                    db_step.duration_ms = elapsed
+                    db_step.note = err_msg
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                task.error_message = err_msg
+                task.verifications_json = self._build_verifications(
+                    plan, task.steps, passed=False, failure_reason=err_msg
+                )
+                self._add_log(db, task.id, "ERROR", "chrome_extension", err_msg)
+                db.commit()
+                db.refresh(task)
+                return task
+
+            if ext_res.extracted_data:
+                req_count = parse_requested_count(task.prompt)
+                is_product = (ext_res.record_type or "product") == "product"
+                record_limit = (
+                    min(max(req_count, 1), 10)
+                    if is_product and req_count is not None
+                    else (5 if is_product else max(len(ext_res.extracted_data), 40))
+                )
+                raw_dom = {
+                    "record_type": ext_res.record_type or "product",
+                    "page_url": last_url,
+                    "page_title": ext_res.page_title or "",
+                    "dom_hrefs": ext_res.dom_hrefs or [],
+                    "records": ext_res.extracted_data,
+                }
+                v_rep = BrowserUseEngine.validate_and_normalize_records(
+                    raw_dom,
+                    limit=record_limit,
+                )
+                extracted_records = v_rep["verified_records"]
+                structured_result = StructuredExtractionResult(
+                    type="product" if v_rep["record_type"] == "product" else "generic",
+                    records=extracted_records,
+                    total_extracted=len(extracted_records),
+                    requested_count=req_count,
+                    warnings=(
+                        [f"Rejected {len(v_rep['rejected_candidates'])} unverified or duplicate links."]
+                        if v_rep["rejected_candidates"]
+                        else []
+                    ),
+                )
+
+            if db_step is not None:
+                db_step.status = "completed"
+                db_step.note = ext_res.note or f"Completed {action_name} in Chrome Extension."
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "chrome_extension",
+                f"Step {planned_step.step_number} ({action_name}) completed on '{last_url}'.",
+                {"step_number": planned_step.step_number, "url": last_url},
+            )
+            db.commit()
+
+        total_elapsed = int((time.perf_counter() - started_perf) * 1000)
+        task.duration_ms = (task.duration_ms or 0) + total_elapsed
+        task.extracted_data_json = extracted_records
+        if structured_result is not None:
+            task.structured_results_json = structured_result.model_dump(mode="json")
+        task.verifications_json = self._build_verifications(plan, task.steps, passed=True)
+        task.status = "completed"
+        task.completed_at = datetime.now(timezone.utc)
+        task.error_message = None
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "chrome_extension",
+            f"Chrome Extension task completed ({len(extracted_records)} verified record(s)).",
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
     async def check_and_resume_after_login(
         self,
         db: Session,
@@ -2170,6 +2498,78 @@ class TaskOrchestrator:
                 "task": task,
             }
 
+        sr = dict(task.structured_results_json or {})
+        login_ctx = sr.get("login_context") if isinstance(sr.get("login_context"), dict) else {}
+        pre_login_url = str(login_ctx.get("login_url") or "")
+        resume_step = int(task.pending_approval_step or login_ctx.get("resume_step") or 1)
+
+        if (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension":
+            task_id_val = task.id
+            task_user_id = task.user_id
+            release_db_session(db)
+            try:
+                ext_res = await self.extension_bridge.dispatch_command(
+                    task_id=task_id_val,
+                    step_number=resume_step,
+                    action="check_auth",
+                    target=pre_login_url,
+                    user_id=task_user_id,
+                    timeout_seconds=15.0,
+                )
+            except ExtensionError as exc:
+                task = self._reattach_task(db, task)
+                task.error_message = exc.message
+                db.commit()
+                db.refresh(task)
+                return {
+                    "authenticated": False,
+                    "resumed": False,
+                    "message": exc.message,
+                    "current_url": None,
+                    "task": task,
+                }
+
+            task = self._reattach_task(db, task)
+            is_authed = bool(ext_res.authenticated and ext_res.status == "completed")
+            if not is_authed:
+                err_msg = str(
+                    ext_res.login_reason
+                    or ext_res.error_message
+                    or "Waiting for user to finish signing in in their Chrome tab."
+                )
+                task.error_message = err_msg
+                db.commit()
+                db.refresh(task)
+                return {
+                    "authenticated": False,
+                    "resumed": False,
+                    "message": err_msg,
+                    "current_url": ext_res.current_url,
+                    "task": task,
+                }
+
+            if "login_context" in sr:
+                sr.pop("login_context", None)
+                task.structured_results_json = sr or None
+            task.error_message = None
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "auth_gate",
+                f"Chrome Extension verified authentication; resuming task from step {resume_step}.",
+                {"resume_step": resume_step, "url": ext_res.current_url},
+            )
+            db.commit()
+            resumed_task = await self.run_task(db, task, start_from_step=resume_step)
+            return {
+                "authenticated": True,
+                "resumed": True,
+                "message": f"Authentication succeeded; resumed from step {resume_step}.",
+                "current_url": ext_res.current_url,
+                "task": resumed_task,
+            }
+
         if not task.session_id:
             return {
                 "authenticated": False,
@@ -2178,11 +2578,6 @@ class TaskOrchestrator:
                 "current_url": task.target_url,
                 "task": task,
             }
-
-        sr = dict(task.structured_results_json or {})
-        login_ctx = sr.get("login_context") if isinstance(sr.get("login_context"), dict) else {}
-        pre_login_url = str(login_ctx.get("login_url") or "")
-        resume_step = int(task.pending_approval_step or login_ctx.get("resume_step") or 1)
 
         task_session_id = task.session_id
         release_db_session(db)
@@ -2358,7 +2753,21 @@ class TaskOrchestrator:
         )
         db.commit()
 
+        if (
+            start_from_step > 1
+            and (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension"
+            and task.mode == "autonomous"
+        ):
+            return await self._run_chrome_extension_task(
+                db,
+                task,
+                approved_steps=approved_steps,
+                start_from_step=start_from_step,
+            )
+
         if task.plan_json is None:
+            if not task.target_url and ext.active_tab_url and ext.active_tab_url.startswith(("http://", "https://")):
+                task.target_url = ext.active_tab_url
             task = await self.plan_task(db, task)
             if task.status == "paused" or task.plan_json is None:
                 return task

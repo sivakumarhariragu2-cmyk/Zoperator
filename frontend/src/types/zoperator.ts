@@ -25,7 +25,23 @@ export type TaskStatus =
 
 export type ExecutionMode = 'autonomous' | 'supervised' | 'verify-only' | 'cross_website';
 
-export type BrowserEngineChoice = 'playwright' | 'browser_use';
+export type BrowserEngineChoice = 'playwright' | 'browser_use' | 'chrome_extension';
+
+export interface ExtensionStatus {
+  connected: boolean;
+  extensionId?: string | null;
+  browserName?: string | null;
+  extensionVersion?: string | null;
+  activeTabUrl?: string | null;
+  activeTabTitle?: string | null;
+  lastSeenAt?: string | null;
+}
+
+export interface ExtensionPairStart {
+  pairingCode: string;
+  expiresAt: string;
+  ttlSeconds: number;
+}
 
 export interface VerificationCheck {
   id: string;

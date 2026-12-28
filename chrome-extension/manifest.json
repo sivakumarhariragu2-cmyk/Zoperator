@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "Z-Operator Browser Bridge",
+  "version": "1.0.0",
+  "description": "Allows Z-Operator AI to operate your active Chrome tab safely using allowlisted actions and authenticated sessions.",
+  "permissions": [
+    "activeTab",
+    "tabs",
+    "scripting",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://zoperator-backend.onrender.com/*",
+    "https://*/*",
+    "http://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "Z-Operator Browser Bridge"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}

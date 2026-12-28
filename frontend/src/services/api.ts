@@ -18,6 +18,8 @@ import type {
   DocumentSummary,
   DocumentTable,
   ExecutionMode,
+  ExtensionPairStart,
+  ExtensionStatus,
   GeneratedFileItem,
   GmailStatus,
   SaveTaskAsWorkflowInput,
@@ -558,6 +560,22 @@ export class ZOperatorApiClient {
       tokenExpired: Boolean(raw.tokenExpired ?? raw.token_expired),
       message: raw.message ?? null,
     };
+  }
+
+  public async getExtensionStatus(): Promise<ExtensionStatus> {
+    return this.request<ExtensionStatus>('/api/extension/status');
+  }
+
+  public async startExtensionPairing(): Promise<ExtensionPairStart> {
+    return this.request<ExtensionPairStart>('/api/extension/pair/start', {
+      method: 'POST',
+    });
+  }
+
+  public async disconnectExtension(): Promise<ExtensionStatus> {
+    return this.request<ExtensionStatus>('/api/extension/disconnect', {
+      method: 'POST',
+    });
   }
 
   // Document Intelligence APIs

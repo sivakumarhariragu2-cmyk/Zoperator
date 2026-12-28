@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Z-Operator Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <div class="container">
+    <div class="header">
+      <div class="title">Z-Operator Bridge</div>
+      <span id="status-badge" class="badge badge-off">Disconnected</span>
+    </div>
+
+    <div class="field">
+      <label for="backend-url">Backend URL</label>
+      <input id="backend-url" type="text" placeholder="http://127.0.0.1:8000" />
+    </div>
+
+    <div class="card">
+      <div class="label">Active Chrome Tab</div>
+      <div id="tab-title" class="value">—</div>
+      <div id="tab-url" class="mono">—</div>
+    </div>
+
+    <div id="pair-section" class="field">
+      <label for="pairing-code">Pairing Code (from Z-Operator Dashboard)</label>
+      <div class="row">
+        <input id="pairing-code" type="text" maxlength="10" placeholder="e.g. A7K9P2" />
+        <button id="pair-btn" class="btn-primary">Pair</button>
+      </div>
+    </div>
+
+    <div id="connected-section" class="hidden">
+      <div class="card">
+        <div class="label">Extension ID</div>
+        <div id="ext-id" class="mono">—</div>
+      </div>
+      <button id="disconnect-btn" class="btn-danger">Disconnect</button>
+    </div>
+
+    <div id="error-box" class="error hidden"></div>
+  </div>
+  <script src="popup.js"></script>
+</body>
+</html>

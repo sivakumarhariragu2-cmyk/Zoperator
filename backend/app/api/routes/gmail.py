@@ -1,7 +1,7 @@
 from typing import List, Optional
 from urllib.parse import urlencode
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
@@ -43,10 +43,30 @@ def gmail_status(
 
 @router.post("/connect", response_model=GmailConnectResponse)
 def gmail_connect(
+    request: Request,
     gmail: GmailService = Depends(get_gmail_service),
 ) -> GmailConnectResponse:
     """Start Google OAuth 2.0 flow with minimum Gmail send/identity scopes."""
-    res = gmail.build_auth_url()
+    settings = getattr(gmail, "_settings", None) or get_settings()
+    forwarded_proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "https").split(",")[0].strip()
+    forwarded_host = (request.headers.get("x-forwarded-host") or request.headers.get("host") or "").split(",")[0].strip()
+    inferred_callback = (
+        f"{forwarded_proto}://{forwarded_host}/api/integrations/gmail/callback"
+        if forwarded_host and "127.0.0.1" not in forwarded_host and "localhost" not in forwarded_host
+        else None
+    )
+
+    origin = (request.headers.get("origin") or "").strip().rstrip("/")
+    allowed_origins = {o.rstrip("/") for o in settings.cors_origins} | {
+        "https://zoperator.vercel.app",
+        "https://zoperator-an7re09wt-hariharans-projects-e1441220.vercel.app",
+    }
+    inferred_frontend = origin if origin and origin in allowed_origins else None
+
+    res = gmail.build_auth_url(
+        redirect_uri=inferred_callback,
+        frontend_redirect_url=inferred_frontend,
+    )
     return GmailConnectResponse(auth_url=res["auth_url"], state=res["state"])
 
 
@@ -58,8 +78,7 @@ async def gmail_callback(
     gmail: GmailService = Depends(get_gmail_service),
 ) -> RedirectResponse:
     """Handle Google OAuth 2.0 callback, store tokens securely, and redirect to UI."""
-    settings = get_settings()
-    base_redirect = settings.gmail_frontend_redirect_url.rstrip("/")
+    base_redirect = gmail.peek_frontend_redirect_url(state)
 
     if error:
         return RedirectResponse(url=f"{base_redirect}/?{urlencode({'gmail': 'error', 'reason': error})}")
