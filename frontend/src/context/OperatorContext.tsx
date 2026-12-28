@@ -215,6 +215,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   const previewTimersRef = useRef<number[]>([]);
   const connectionPromiseRef = useRef<Promise<SystemHealth> | null>(null);
   const mountedRef = useRef(true);
+  const pollInFlightRef = useRef(false);
 
   const setTaskBusy = useCallback((taskId: string, busy: boolean) => {
     setBusyTaskIds((prev) => {
@@ -552,10 +553,24 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   useEffect(() => {
     if (!hasActiveBackendTask) return;
     const interval = window.setInterval(() => {
-      void refreshData();
-    }, 1500);
+      if (pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      void apiClient
+        .listTasks()
+        .then((remoteTasks) => {
+          if (mountedRef.current) {
+            setTasks(remoteTasks);
+          }
+        })
+        .catch(() => {
+          // ignore transient poll errors; next tick will retry
+        })
+        .finally(() => {
+          pollInFlightRef.current = false;
+        });
+    }, 4000);
     return () => window.clearInterval(interval);
-  }, [hasActiveBackendTask, refreshData]);
+  }, [hasActiveBackendTask]);
 
   const updateSettings = useCallback(
     (patch: Partial<AppSettings>) => {

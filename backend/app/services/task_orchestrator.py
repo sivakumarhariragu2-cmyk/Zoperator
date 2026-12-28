@@ -2952,15 +2952,21 @@ class TaskOrchestrator:
                 )
 
             try:
-                try:
-                    ext_res = await asyncio.wait_for(
-                        _execute_site_pipeline(),
-                        timeout=_CROSS_SITE_TIMEOUT_SECONDS,
-                    )
-                except asyncio.TimeoutError as timeout_exc:
+                site_task = asyncio.create_task(_execute_site_pipeline())
+                done, _ = await asyncio.wait(
+                    {site_task},
+                    timeout=_CROSS_SITE_TIMEOUT_SECONDS,
+                )
+                if site_task not in done:
+                    site_task.cancel()
+                    try:
+                        await asyncio.wait({site_task}, timeout=2.0)
+                    except Exception:
+                        pass
                     raise BrowserTimeoutError(
                         f"Timed out after {int(_CROSS_SITE_TIMEOUT_SECONDS)}s while processing {label}."
-                    ) from timeout_exc
+                    )
+                ext_res = await site_task
 
                 if ext_res.status == "pending":
                     raise BrowserActionError(
@@ -3162,11 +3168,13 @@ class TaskOrchestrator:
                 self._add_log(db, task.id, "ERROR", "cross_website", err_msg, {"url": site_url})
             finally:
                 if site_session_id:
+                    close_task = asyncio.create_task(
+                        self.browser_engine.close_session(site_session_id)
+                    )
                     try:
-                        await asyncio.wait_for(
-                            self.browser_engine.close_session(site_session_id),
-                            timeout=5.0,
-                        )
+                        done_close, _ = await asyncio.wait({close_task}, timeout=2.0)
+                        if close_task not in done_close:
+                            close_task.cancel()
                     except Exception:
                         pass
 
