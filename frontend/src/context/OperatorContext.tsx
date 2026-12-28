@@ -63,7 +63,10 @@ function loadSettings(): AppSettings {
     const merged = { ...DEFAULT_SETTINGS, ...parsed };
     if (
       import.meta.env.VITE_API_BASE_URL &&
-      (!parsed.apiBaseUrl || parsed.apiBaseUrl === 'http://localhost:8000')
+      (!parsed.apiBaseUrl ||
+        parsed.apiBaseUrl === 'http://localhost:8000' ||
+        parsed.apiBaseUrl === 'http://127.0.0.1:8000' ||
+        parsed.apiBaseUrl === 'http://127.0.0.1:8001')
     ) {
       merged.apiBaseUrl = ENV_API_BASE_URL;
       merged.wsBaseUrl = ENV_WS_BASE_URL;

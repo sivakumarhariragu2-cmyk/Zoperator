@@ -108,12 +108,15 @@ export class ZOperatorApiClient {
 
     try {
       const token = this.getAuthToken();
+      const baseHeaders: Record<string, string> = {
+        ...(options.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
       const response = await fetch(`${this.baseUrl}${path}`, {
         ...options,
         signal: controller.signal,
         headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          ...baseHeaders,
           ...(options.headers ?? {}),
         },
       });
