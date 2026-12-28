@@ -32,6 +32,10 @@ from app.services.browser_engine import (
     PlaywrightBrowserEngine,
     StepExecutionResult,
 )
+from app.services.browser_use_engine import (
+    BrowserUseEngine,
+    BrowserUseUnavailableError,
+)
 from app.services.dom_intelligence import deduplicate_records, parse_requested_count
 from app.services.excel_engine import (
     ALLOWED_EXCEL_EXTENSIONS,
@@ -280,9 +284,11 @@ class TaskOrchestrator:
         excel_engine: Optional[ExcelAutomationEngine] = None,
         form_engine: Optional[UniversalFormEngine] = None,
         gmail_service: Optional[GmailService] = None,
+        browser_use_engine: Optional[BrowserUseEngine] = None,
     ) -> None:
         self.ai_router = ai_router
         self.browser_engine = browser_engine
+        self.browser_use_engine = browser_use_engine or BrowserUseEngine()
         self.excel_engine = excel_engine or get_excel_engine()
         self.form_engine = form_engine or UniversalFormEngine()
         self.gmail_service = gmail_service or get_gmail_service()
@@ -532,6 +538,20 @@ class TaskOrchestrator:
                     )
                     db.refresh(task)
                     return task
+
+            if (
+                (getattr(task, "browser_engine", "playwright") or "playwright") == "browser_use"
+                and task.mode == "autonomous"
+                and not _is_gmail_task(task.prompt)
+                and not _is_form_task(task.prompt, task.target_url)
+                and not any(
+                    kw in (task.prompt or "").lower()
+                    for kw in ("excel", "spreadsheet", "workbook", ".xlsx")
+                )
+            ):
+                handled_task = await self._run_browser_use_task(db, task)
+                if handled_task is not None:
+                    return handled_task
 
         if task.plan_json is None:
             task = await self.plan_task(db, task)
@@ -1915,6 +1935,175 @@ class TaskOrchestrator:
             "INFO",
             "gmail",
             f"Email sent via Gmail API to {send_res.to} (message_id={send_res.message_id}).",
+        )
+        db.commit()
+        db.refresh(task)
+        return task
+
+    async def _run_browser_use_task(self, db: Session, task: Task) -> Optional[Task]:
+        """
+        Execute an autonomous browser task via BrowserUseEngine.
+        Returns the updated Task, or None to fall back to Playwright when Browser Use is unavailable.
+        """
+        task.status = "running"
+        task.started_at = task.started_at or datetime.now(timezone.utc)
+        task.error_message = None
+        task.pending_approval_step = None
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "browser_use",
+            "Dispatching autonomous task to Browser Use engine.",
+            {"target_url": task.target_url, "headless": task.headless},
+        )
+        db.commit()
+
+        cdp_url = getattr(self.browser_engine, "_cdp_url", None)
+        try:
+            res = await self.browser_use_engine.run_task(
+                instruction=task.prompt,
+                target_url=task.target_url,
+                headless=task.headless,
+                max_steps=task.max_steps,
+                cdp_url=cdp_url,
+            )
+        except BrowserUseUnavailableError as exc:
+            self._add_log(
+                db,
+                task.id,
+                "WARNING",
+                "browser_use",
+                f"Browser Use unavailable ({exc.message}); falling back to Playwright engine.",
+            )
+            db.commit()
+            return None
+        except Exception as exc:
+            err_msg = f"Browser Use execution failed unexpectedly: {exc}"
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = err_msg
+            self._add_log(db, task.id, "ERROR", "browser_use", err_msg)
+            db.commit()
+            db.refresh(task)
+            return task
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        task.duration_ms = res.duration_ms
+        if res.current_url and not task.target_url:
+            task.target_url = res.current_url
+
+        db.query(TaskExecutionStep).filter(TaskExecutionStep.task_id == task.id).delete()
+        step_status = (
+            "completed"
+            if res.status == "completed"
+            else ("login_required" if res.status == "login_required" else "failed")
+        )
+        db.add(
+            TaskExecutionStep(
+                task_id=task.id,
+                step_index=1,
+                action="browser_use_autonomous",
+                target=res.current_url or task.target_url or "autonomous",
+                status=step_status,
+                duration_ms=res.duration_ms,
+                note=(
+                    res.login_reason
+                    if res.status == "login_required"
+                    else (res.error_message or f"Completed in {res.steps_taken} step(s) via {res.provider}/{res.model}")
+                ),
+            )
+        )
+
+        if res.status == "login_required":
+            task.status = "login_required"
+            task.pending_approval_step = 1
+            task.error_message = res.login_reason or "Login Required: website authentication required."
+            self._add_log(
+                db,
+                task.id,
+                "INFO",
+                "auth_gate",
+                task.error_message,
+                {"engine": "browser_use", "steps_taken": res.steps_taken, "url": res.current_url},
+            )
+            db.commit()
+            db.refresh(task)
+            return task
+
+        if res.status in ("blocked", "failed"):
+            task.status = "failed"
+            task.completed_at = datetime.now(timezone.utc)
+            task.error_message = res.error_message or "Browser Use task failed."
+            task.verifications_json = [
+                {
+                    "id": f"ver-{uuid.uuid4().hex[:8]}",
+                    "label": "Browser Use Execution",
+                    "type": "dom",
+                    "status": "failed",
+                    "detail": task.error_message,
+                    "confidence": 0.0,
+                    "timestamp": now_iso,
+                }
+            ]
+            self._add_log(
+                db,
+                task.id,
+                "ERROR",
+                "browser_use",
+                task.error_message,
+                {
+                    "steps_taken": res.steps_taken,
+                    "llm_calls": res.llm_calls,
+                    "usage": res.usage,
+                    "errors": res.errors,
+                },
+            )
+            db.commit()
+            db.refresh(task)
+            return task
+
+        # Completed with verified DOM extraction
+        task.extracted_data_json = res.extracted_data
+        task.structured_results_json = (
+            res.structured_extraction.model_dump(mode="json")
+            if res.structured_extraction is not None
+            else None
+        )
+        uv = res.url_verification or {}
+        ver_detail = (
+            f"Extracted {len(res.extracted_data)} verified DOM record(s) from '{res.current_url}' "
+            f"(urls_verified={uv.get('all_urls_verified', False)}, checked={uv.get('total_dom_hrefs_checked', 0)} hrefs)."
+        )
+        task.verifications_json = [
+            {
+                "id": f"ver-{uuid.uuid4().hex[:8]}",
+                "label": f"Browser Use DOM Extraction ({res.current_url or 'target'})",
+                "type": "dom",
+                "status": "passed",
+                "detail": ver_detail,
+                "confidence": 1.0 if uv.get("all_urls_verified") else 0.7,
+                "timestamp": now_iso,
+            }
+        ]
+        task.status = "completed"
+        task.completed_at = datetime.now(timezone.utc)
+        task.error_message = None
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "browser_use",
+            ver_detail,
+            {
+                "provider": res.provider,
+                "model": res.model,
+                "steps_taken": res.steps_taken,
+                "llm_calls": res.llm_calls,
+                "duration_ms": res.duration_ms,
+                "usage": res.usage,
+                "url_verification": uv,
+            },
         )
         db.commit()
         db.refresh(task)

@@ -25,6 +25,8 @@ export type TaskStatus =
 
 export type ExecutionMode = 'autonomous' | 'supervised' | 'verify-only' | 'cross_website';
 
+export type BrowserEngineChoice = 'playwright' | 'browser_use';
+
 export interface VerificationCheck {
   id: string;
   label: string;
@@ -85,6 +87,7 @@ export interface TaskRun {
   workflowId?: string | null;
   parentTaskId?: string | null;
   targetUrl?: string;
+  browserEngine?: BrowserEngineChoice;
   steps: ExecutionStep[];
   verifications: VerificationCheck[];
   plan?: TaskPlan | null;

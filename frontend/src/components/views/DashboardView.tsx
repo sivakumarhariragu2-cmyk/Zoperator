@@ -17,7 +17,7 @@ import {
   Terminal,
 } from 'lucide-react';
 import { useOperator } from '../../context/OperatorContext';
-import type { ExecutionMode } from '../../types/zoperator';
+import type { BrowserEngineChoice, ExecutionMode } from '../../types/zoperator';
 import { ZEmblem3D } from '../brand/ZEmblem3D';
 import { EmeraldWaveform } from '../ui/EmeraldWaveform';
 import { EmptyState } from '../ui/EmptyState';
@@ -30,6 +30,8 @@ export const DashboardView: React.FC = () => {
     setCommandDraft,
     executionMode,
     setExecutionMode,
+    browserEngine,
+    setBrowserEngine,
     startTask,
     approveTask,
     cancelTask,
@@ -229,6 +231,30 @@ export const DashboardView: React.FC = () => {
                 <span className="hidden md:inline-block ml-2 font-mono text-[11px] text-zinc-500">
                   Ctrl + Enter
                 </span>
+                {executionMode === 'autonomous' && (
+                  <div className="flex items-center gap-1.5 ml-0 sm:ml-3 pl-0 sm:pl-3 sm:border-l sm:border-white/[0.08]">
+                    <span className="text-[11px] font-medium text-zinc-500">Engine:</span>
+                    {(
+                      [
+                        { id: 'playwright', label: 'Playwright (Default)' },
+                        { id: 'browser_use', label: 'Browser Use (Autonomous)' },
+                      ] as { id: BrowserEngineChoice; label: string }[]
+                    ).map((eng) => (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        onClick={() => setBrowserEngine(eng.id)}
+                        className={`rounded-lg px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                          browserEngine === eng.id
+                            ? 'bg-emerald-500/20 text-emerald-200 border border-emerald-500/35'
+                            : 'text-zinc-400 border border-white/[0.06] hover:bg-white/[0.04] hover:text-zinc-200'
+                        }`}
+                      >
+                        {eng.label}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center gap-3">

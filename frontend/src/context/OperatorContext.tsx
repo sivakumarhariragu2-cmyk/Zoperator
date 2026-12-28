@@ -16,6 +16,7 @@ import { ApiError, apiClient } from '../services/api';
 import type {
   AppSettings,
   AuthUser,
+  BrowserEngineChoice,
   BrowserSession,
   BrowserSessionDomSummary,
   BrowserSessionScreenshot,
@@ -93,6 +94,8 @@ interface OperatorContextValue {
   setCommandDraft: (value: string) => void;
   executionMode: ExecutionMode;
   setExecutionMode: (mode: ExecutionMode) => void;
+  browserEngine: BrowserEngineChoice;
+  setBrowserEngine: (engine: BrowserEngineChoice) => void;
   systemHealth: SystemHealth;
   refreshConnection: () => Promise<SystemHealth>;
   refreshData: () => Promise<void>;
@@ -196,6 +199,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   const [executionMode, setExecutionMode] = useState<ExecutionMode>(
     () => loadSettings().defaultMode
   );
+  const [browserEngine, setBrowserEngine] = useState<BrowserEngineChoice>('playwright');
   const [systemHealth, setSystemHealth] = useState<SystemHealth>({
     status: 'connecting',
     lastCheckedAt: new Date().toISOString(),
@@ -832,6 +836,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
             headless: settings.headlessBrowser,
             max_steps: settings.maxStepsPerTask,
             strict_verification: settings.strictVerification,
+            browser_engine: chosenMode === 'autonomous' ? browserEngine : 'playwright',
           });
           upsertTask(created);
           setActiveTaskId(created.id);
@@ -1656,6 +1661,8 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       setCommandDraft,
       executionMode,
       setExecutionMode,
+      browserEngine,
+      setBrowserEngine,
       systemHealth,
       refreshConnection,
       refreshData,
@@ -1732,6 +1739,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       refreshGeneratedFiles,
       registerUser,
       executionMode,
+      browserEngine,
       systemHealth,
       refreshConnection,
       refreshData,

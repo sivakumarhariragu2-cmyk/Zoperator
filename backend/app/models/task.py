@@ -29,6 +29,7 @@ class Task(Base):
     )
     prompt: Mapped[str] = mapped_column(Text, nullable=False)
     mode: Mapped[str] = mapped_column(String(32), nullable=False, default="autonomous")
+    browser_engine: Mapped[str] = mapped_column(String(32), nullable=False, default="playwright")
     status: Mapped[str] = mapped_column(String(32), nullable=False, default="queued", index=True)
 
     headless: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)

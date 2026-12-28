@@ -143,6 +143,7 @@ async def create_task(
         max_steps=payload.max_steps,
         strict_verification=payload.strict_verification,
         target_url=resolved_target_url,
+        browser_engine=payload.browser_engine,
         parent_task_id=selected_parent.id if selected_parent is not None else None,
         workflow_id=selected_parent.workflow_id if selected_parent is not None else None,
         user_id=current_user.id if current_user is not None else None,

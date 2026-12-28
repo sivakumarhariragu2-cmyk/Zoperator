@@ -8,6 +8,7 @@ from app.schemas.extraction import StructuredExtractionResult
 from app.schemas.plan import TaskExecutionPlan
 
 ExecutionMode = Literal["autonomous", "supervised", "verify-only", "cross_website"]
+BrowserEngineChoice = Literal["playwright", "browser_use"]
 TaskStatus = Literal[
     "queued",
     "planning",
@@ -30,6 +31,7 @@ class TaskCreate(BaseModel):
     max_steps: int = Field(default=25, ge=1, le=200)
     strict_verification: bool = True
     target_url: Optional[str] = Field(default=None, max_length=2048)
+    browser_engine: BrowserEngineChoice = "playwright"
     auto_run: bool = False
 
 
@@ -74,6 +76,7 @@ class TaskResponse(CamelModel):
     workflow_id: Optional[str] = None
     parent_task_id: Optional[str] = None
     target_url: Optional[str] = None
+    browser_engine: BrowserEngineChoice = "playwright"
     steps: List[TaskStepResponse] = Field(default_factory=list)
     verifications: List[VerificationCheckSchema] = Field(
         default_factory=list,

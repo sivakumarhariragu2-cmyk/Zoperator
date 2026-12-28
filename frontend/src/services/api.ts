@@ -1,6 +1,7 @@
 import type {
   AuthTokenResponse,
   AuthUser,
+  BrowserEngineChoice,
   BrowserEngineInfo,
   BrowserSession,
   BrowserSessionScreenshot,
@@ -40,6 +41,7 @@ export interface CreateTaskPayload {
   headless?: boolean;
   max_steps?: number;
   strict_verification?: boolean;
+  browser_engine?: BrowserEngineChoice;
   auto_run?: boolean;
 }
 

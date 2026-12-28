@@ -70,6 +70,8 @@ class Settings(BaseSettings):
     browser_action_timeout_ms: int = 5000
     browser_viewport_width: int = 1440
     browser_viewport_height: int = 900
+    browser_use_enabled: bool = True
+    browser_use_max_steps: int = 15
 
     # Windows Desktop Excel COM Automation
     excel_allowed_roots: List[str] = [
