@@ -178,6 +178,7 @@ async def inspect_dom_summary(page: Page) -> Dict[str, Any]:
                 tag: el.tagName.toLowerCase(),
                 text: (el.innerText || el.getAttribute('value') || el.getAttribute('aria-label') || el.getAttribute('title') || '').trim().slice(0, 80),
                 ariaLabel: el.getAttribute('aria-label') || el.getAttribute('title') || '',
+                href: el.getAttribute('href') || '',
                 selector: buildSelector(el),
             }));
 
@@ -337,8 +338,46 @@ def generate_self_healing_candidates(target: str) -> List[str]:
 
 
 _INTENT_STOPWORDS = frozenset(
-    {"div", "span", "input", "btn", "button", "textbox", "box", "field", "element", "the", "a", "an"}
+    {
+        "div",
+        "span",
+        "input",
+        "btn",
+        "button",
+        "textbox",
+        "box",
+        "field",
+        "element",
+        "the",
+        "a",
+        "an",
+        "wiki",
+        "href",
+        "http",
+        "https",
+        "www",
+        "org",
+        "com",
+        "html",
+        "php",
+        "index",
+        "link",
+        "url",
+    }
 )
+
+_EXPLICIT_HREF_RE = re.compile(r"href\s*[*^$~]?=\s*['\"]([^'\"]+)['\"]", re.IGNORECASE)
+
+
+def extract_explicit_href_target(target: str) -> Optional[str]:
+    """Return the explicit href value from a CSS selector like a[href='/wiki/Foo'], if present."""
+    if not target:
+        return None
+    m = _EXPLICIT_HREF_RE.search(target)
+    if not m:
+        return None
+    val = m.group(1).strip()
+    return val or None
 
 
 def _extract_intent_tokens(target: str) -> List[str]:
@@ -496,14 +535,15 @@ async def resolve_adaptive_locator(
             ]
         )
     elif action_type == "click":
-        semantic_locators.extend(
-            [
-                page.get_by_role("button", name=candidate),
-                page.get_by_role("link", name=candidate),
-                page.get_by_label(candidate, exact=False),
-                page.get_by_text(candidate, exact=False),
-            ]
-        )
+        if not extract_explicit_href_target(candidate):
+            semantic_locators.extend(
+                [
+                    page.get_by_role("button", name=candidate),
+                    page.get_by_role("link", name=candidate),
+                    page.get_by_label(candidate, exact=False),
+                    page.get_by_text(candidate, exact=False),
+                ]
+            )
     else:
         semantic_locators.extend(
             [
@@ -549,7 +589,13 @@ async def resolve_adaptive_locator(
                     best_score = score
                     best_selector = inp["selector"]
         elif action_type == "click":
+            explicit_href = extract_explicit_href_target(candidate)
+            explicit_href_low = explicit_href.lower() if explicit_href else None
             for btn in summary.get("buttons", []):
+                if explicit_href_low:
+                    btn_href = (btn.get("href") or "").strip().lower()
+                    if not btn_href or explicit_href_low not in btn_href:
+                        continue
                 txt_low = (btn.get("text") or "").strip().lower()
                 aria_low = (btn.get("ariaLabel") or "").strip().lower()
                 hay = f"{txt_low} {aria_low}".strip()
@@ -563,7 +609,8 @@ async def resolve_adaptive_locator(
                     best_score = score
                     best_selector = btn["selector"]
 
-        if best_selector and best_score >= 1:
+        min_score = 2 if (action_type == "click" and len(tokens) >= 2) else 1
+        if best_selector and best_score >= min_score:
             loc = page.locator(best_selector)
             valid = await _pick_visible_enabled(loc, require_enabled=require_enabled)
             if valid is not None:

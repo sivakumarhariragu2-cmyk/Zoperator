@@ -11,6 +11,7 @@ import sys
 import threading
 import time
 from typing import Any, Coroutine, Dict, List, Optional, Set, TypeVar
+from urllib.parse import urlparse
 import uuid
 
 from fastapi import status
@@ -31,6 +32,7 @@ from app.schemas.extraction import StructuredExtractionResult
 from app.schemas.plan import PlannedStep, TaskExecutionPlan
 from app.services.dom_intelligence import (
     detect_captcha_or_antibot,
+    extract_explicit_href_target,
     extract_structured_universal,
     extract_universal,
     inspect_dom_summary,
@@ -1016,6 +1018,11 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                         raise
                 if response is not None and response.status in (502, 503, 504):
                     for retry_idx, backoff_s in enumerate((1.5, 3.0), start=1):
+                        if initial_wait_until == "commit":
+                            try:
+                                await page.wait_for_load_state("domcontentloaded", timeout=3000)
+                            except PlaywrightTimeoutError:
+                                pass
                         try:
                             body_snippet = (
                                 await page.evaluate(
@@ -1123,32 +1130,79 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                             except PlaywrightTimeoutError:
                                 pass
 
-                    try:
-                        await self._perform_with_retry(
-                            page,
-                            step.target_description,
-                            "click",
-                            _do_click,
-                            recovery_trace=recovery_notes,
-                        )
-                    except BrowserActionError:
-                        # Universal fallback for search/submit buttons: submit via Enter on active searchbox
-                        submitted = False
-                        if any(k in f"{step.target_description} {step.expected_outcome}".lower() for k in ("search", "submit")):
-                            q_loc = page.locator("input[type='search'], [role='searchbox'], [role='combobox'], input[name='q'], textarea[name='q']").first
-                            if await q_loc.count() > 0 and await q_loc.is_visible():
-                                await q_loc.focus()
-                                await q_loc.press("Enter", no_wait_after=True)
-                                try:
-                                    await page.wait_for_load_state("domcontentloaded", timeout=self.navigation_timeout_ms)
-                                except PlaywrightTimeoutError:
-                                    pass
+                    explicit_href = extract_explicit_href_target(step.target_description)
+                    is_wiki_article_target = bool(
+                        explicit_href
+                        and explicit_href.lower().startswith("/wiki/")
+                        and "wikipedia.org" in (page.url or "").lower()
+                    )
+
+                    if is_wiki_article_target and explicit_href:
+                        parsed_cur = urlparse(page.url or "")
+                        if parsed_cur.path in ("", "/"):
+                            try:
+                                await page.wait_for_load_state("domcontentloaded", timeout=4000)
+                                await page.wait_for_timeout(400)
+                            except PlaywrightTimeoutError:
+                                pass
+
+                    if is_wiki_article_target and explicit_href and explicit_href.lower() in (page.url or "").lower():
+                        recovery_notes.append(f"Already at target Wikipedia URL: {page.url}")
+                    else:
+                        try:
+                            await self._perform_with_retry(
+                                page,
+                                step.target_description,
+                                "click",
+                                _do_click,
+                                recovery_trace=recovery_notes,
+                            )
+                        except BrowserActionError:
+                            # Universal fallback for search/submit buttons: submit via Enter on active searchbox
+                            submitted = False
+                            if any(k in f"{step.target_description} {step.expected_outcome}".lower() for k in ("search", "submit")):
+                                q_loc = page.locator("input[type='search'], [role='searchbox'], [role='combobox'], input[name='q'], textarea[name='q']").first
+                                if await q_loc.count() > 0 and await q_loc.is_visible():
+                                    await q_loc.focus()
+                                    await q_loc.press("Enter", no_wait_after=True)
+                                    try:
+                                        await page.wait_for_load_state("domcontentloaded", timeout=self.navigation_timeout_ms)
+                                    except PlaywrightTimeoutError:
+                                        pass
+                                    submitted = True
+                            if not submitted and is_wiki_article_target and explicit_href:
+                                parsed_cur = urlparse(page.url or "")
+                                netloc = (parsed_cur.netloc or "").lower()
+                                wiki_host = "en.wikipedia.org" if netloc in ("", "www.wikipedia.org", "wikipedia.org") else parsed_cur.netloc
+                                target_url = f"https://{wiki_host}{explicit_href}"
+                                await page.goto(
+                                    target_url,
+                                    wait_until="domcontentloaded",
+                                    timeout=self.navigation_timeout_ms,
+                                )
+                                recovery_notes.append(
+                                    f"Navigated directly to exact Wikipedia article '{target_url}'"
+                                )
                                 submitted = True
-                        if not submitted:
-                            raise
+                            if not submitted:
+                                raise
+
+                    if explicit_href and explicit_href.lower().startswith("/wiki/"):
+                        final_url = handle.page.url or ""
+                        if explicit_href.lower() not in final_url.lower():
+                            raise BrowserActionError(
+                                f"Navigation destination mismatch: expected '{explicit_href}' in URL, got '{final_url}'"
+                            )
 
             elif step.action_type == "type":
                 value = step.input_value if step.input_value is not None else ""
+                if "flipkart." in (page.url or "").lower():
+                    try:
+                        close_btn = page.locator("button.b3wTlE, span._30XB9F, button:has-text('✕')").first
+                        if await close_btn.count() > 0 and await close_btn.is_visible():
+                            await close_btn.click(timeout=1500)
+                    except Exception:
+                        pass
 
                 async def _do_type(loc: Locator) -> None:
                     await loc.fill(value, timeout=self.action_timeout_ms)
@@ -1446,7 +1500,16 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 raise BrowserActionError(
                     f"Access denied / anti-bot protection on {site_label}."
                 )
-            if "captcha" in body_head or "verify you are human" in body_head:
+            if any(
+                marker in body_head
+                for marker in (
+                    "captcha",
+                    "verify you are human",
+                    "robot check",
+                    "automated access",
+                    "click the button below to continue shopping",
+                )
+            ):
                 raise BrowserActionError(
                     f"CAPTCHA / anti-bot challenge detected on {site_label}."
                 )
@@ -1457,6 +1520,21 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
 
         # 1. If we are on a homepage / storefront / search page, search and open a matching product page
         if search_query and not is_individual_product_url(current_url):
+            if "flipkart." in site_label:
+                try:
+                    close_btn = page.locator("button.b3wTlE, span._30XB9F, button:has-text('✕')").first
+                    if await close_btn.count() > 0 and await close_btn.is_visible():
+                        await close_btn.click(timeout=1500)
+                        await asyncio.sleep(0.3)
+                except Exception:
+                    pass
+                try:
+                    await page.locator("input[name='q'], input[title*='Search' i]").first.wait_for(
+                        state="visible", timeout=3000
+                    )
+                except PlaywrightTimeoutError:
+                    pass
+
             search_selectors: List[str] = []
             if "amazon." in site_label:
                 search_selectors.extend(["input#twotabsearchtextbox", "input[name='field-keywords']"])
@@ -1476,31 +1554,45 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             search_input = None
             for sel in search_selectors:
                 try:
-                    loc = page.locator(sel).first
-                    if await loc.count() > 0:
+                    loc = page.locator(sel)
+                    cnt = await loc.count()
+                    if cnt == 0:
+                        continue
+                    if cnt == 1:
                         try:
-                            await loc.wait_for(state="visible", timeout=2500)
+                            await loc.first.wait_for(state="visible", timeout=2500)
                         except PlaywrightTimeoutError:
                             pass
-                        if await loc.is_visible():
-                            search_input = loc
+                    for idx in range(min(cnt, 4)):
+                        cand = loc.nth(idx)
+                        if await cand.is_visible():
+                            search_input = cand
                             break
+                    if search_input is not None:
+                        break
                 except Exception:
                     continue
 
             if search_input is not None:
-                prev_url = page.url
-                await search_input.fill(search_query, timeout=min(self.action_timeout_ms, 5000))
-                await search_input.press("Enter", no_wait_after=True)
                 try:
-                    await page.wait_for_url(lambda u: u != prev_url, timeout=6000)
-                except PlaywrightTimeoutError:
-                    pass
-                try:
-                    await page.wait_for_load_state("domcontentloaded", timeout=10000)
-                except PlaywrightTimeoutError:
-                    pass
-                await asyncio.sleep(2.0)
+                    prev_url = page.url
+                    await search_input.fill(search_query, timeout=min(self.action_timeout_ms, 5000))
+                    await search_input.press("Enter", no_wait_after=True)
+                    try:
+                        await page.wait_for_url(lambda u: u != prev_url, timeout=6000)
+                    except PlaywrightTimeoutError:
+                        pass
+                    try:
+                        await page.wait_for_load_state("domcontentloaded", timeout=10000)
+                    except PlaywrightTimeoutError:
+                        pass
+                    await asyncio.sleep(2.0)
+                except Exception as search_exc:
+                    logger.warning(
+                        "Homepage search input interaction failed on %s (%s); will try direct search URL fallback.",
+                        site_label,
+                        search_exc,
+                    )
 
             async def _collect_candidate_links() -> List[Dict[str, str]]:
                 try:
@@ -1922,6 +2014,32 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 await asyncio.sleep(1.0)
 
         final_url = (page.url or site_url or "").strip()
+        if not title:
+            try:
+                body_head = (
+                    await page.evaluate(
+                        "() => ((document.title || '') + ' ' + (document.body ? document.body.innerText.slice(0, 800) : '')).toLowerCase()"
+                    )
+                    or ""
+                )
+                if any(
+                    marker in body_head
+                    for marker in (
+                        "captcha",
+                        "verify you are human",
+                        "robot check",
+                        "automated access",
+                        "click the button below to continue shopping",
+                    )
+                ):
+                    raise BrowserActionError(
+                        f"CAPTCHA / anti-bot challenge detected on {site_label}."
+                    )
+            except BrowserActionError:
+                raise
+            except Exception:
+                pass
+
         if not title or not is_individual_product_url(final_url):
             raise BrowserActionError(
                 f"Could not extract a valid individual product record from {site_label}."
