@@ -1,3 +1,5 @@
+import logging
+import time
 from typing import List
 
 from fastapi import APIRouter, Depends, File, Query, Response, UploadFile, status
@@ -27,6 +29,7 @@ from app.services.document_processor import (
 )
 
 router = APIRouter(prefix="/documents", tags=["documents"])
+logger = logging.getLogger("zoperator.documents")
 
 
 def _to_summary(doc: DocumentRecord) -> DocumentSummaryResponse:
@@ -127,10 +130,46 @@ async def upload_document(
 
 @router.get("", response_model=List[DocumentSummaryResponse])
 def list_documents(db: Session = Depends(get_db)) -> List[DocumentSummaryResponse]:
-    """List uploaded documents ordered from newest to oldest."""
-    stmt = select(DocumentRecord).order_by(DocumentRecord.created_at.desc())
-    docs = list(db.scalars(stmt).all())
-    return [_to_summary(d) for d in docs]
+    """List uploaded documents ordered from newest to oldest without loading large JSON blobs."""
+    started = time.perf_counter()
+    stmt = (
+        select(
+            DocumentRecord.id,
+            DocumentRecord.original_filename,
+            DocumentRecord.file_type,
+            DocumentRecord.mime_type,
+            DocumentRecord.size_bytes,
+            DocumentRecord.sha256,
+            DocumentRecord.page_count,
+            DocumentRecord.status,
+            DocumentRecord.error_message,
+            DocumentRecord.edited_json.is_not(None).label("has_edits"),
+            DocumentRecord.created_at,
+            DocumentRecord.updated_at,
+        )
+        .order_by(DocumentRecord.created_at.desc())
+    )
+    rows = db.execute(stmt).all()
+    summaries = [
+        DocumentSummaryResponse(
+            id=row.id,
+            original_filename=row.original_filename,
+            file_type=row.file_type,
+            mime_type=row.mime_type,
+            size_bytes=row.size_bytes,
+            sha256=row.sha256,
+            page_count=row.page_count,
+            status=row.status,
+            error_message=row.error_message,
+            has_edits=bool(row.has_edits),
+            created_at=row.created_at,
+            updated_at=row.updated_at,
+        )
+        for row in rows
+    ]
+    elapsed_ms = int((time.perf_counter() - started) * 1000)
+    logger.info("list_documents returned %d summary row(s) in %dms", len(summaries), elapsed_ms)
+    return summaries
 
 
 def _resolve_doc_payload(doc: DocumentRecord, use_edited: bool) -> dict:
