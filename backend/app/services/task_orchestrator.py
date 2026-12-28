@@ -2906,13 +2906,25 @@ class TaskOrchestrator:
                     expected_outcome=f"Load {initial_nav_url}",
                     verification_criteria=f"{label} loaded",
                 )
+                t_nav_site = time.perf_counter()
                 nav_res = await self.browser_engine.execute_step(
                     session_id=site_session_id,
                     step=nav_step,
                     approved=True,
                     instruction=objective,
                     wait_until="commit",
+                    timeout_ms=20000,
+                    max_5xx_retries=1,
                 )
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "cross_website",
+                    f"[{idx}/{len(urls)}] Search navigation on {label} completed ({int((time.perf_counter() - t_nav_site) * 1000)}ms).",
+                    {"url": initial_nav_url, "stage": "navigate_done"},
+                )
+                db.commit()
                 if getattr(nav_res, "status", "completed") != "completed":
                     raise BrowserActionError(
                         getattr(nav_res, "error_message", None)
@@ -2930,12 +2942,34 @@ class TaskOrchestrator:
                 db.commit()
 
                 if hasattr(self.browser_engine, "cross_website_search_and_extract"):
-                    structured_ext = await self.browser_engine.cross_website_search_and_extract(
-                        session_id=site_session_id,
-                        site_url=site_url,
-                        search_query=search_query,
-                        keywords=product_keywords,
-                    )
+                    cw_stage_logs: List[str] = []
+                    try:
+                        structured_ext = await self.browser_engine.cross_website_search_and_extract(
+                            session_id=site_session_id,
+                            site_url=site_url,
+                            search_query=search_query,
+                            keywords=product_keywords,
+                            stage_logs=cw_stage_logs,
+                        )
+                    except TypeError:
+                        structured_ext = await self.browser_engine.cross_website_search_and_extract(
+                            session_id=site_session_id,
+                            site_url=site_url,
+                            search_query=search_query,
+                            keywords=product_keywords,
+                        )
+                    finally:
+                        for s_msg in cw_stage_logs:
+                            self._add_log(
+                                db,
+                                task.id,
+                                "INFO",
+                                "cross_website",
+                                f"[{idx}/{len(urls)}] {s_msg}",
+                                {"url": site_url, "stage": "sub_stage"},
+                            )
+                        if cw_stage_logs:
+                            db.commit()
                     return StepExecutionResult(
                         step_number=2,
                         action_type="extract",
@@ -3103,7 +3137,16 @@ class TaskOrchestrator:
                 err_low = err_msg.lower()
                 is_blocked = any(
                     kw in err_low
-                    for kw in ("captcha", "anti-bot", "access denied", "access restricted", "http 403")
+                    for kw in (
+                        "captcha",
+                        "anti-bot",
+                        "access denied",
+                        "access restricted",
+                        "http 403",
+                        "http 429",
+                        "rate-limited",
+                        "rate limited",
+                    )
                 )
                 is_not_found = any(
                     kw in err_low

@@ -1215,6 +1215,8 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         approved: bool = False,
         instruction: str = "",
         wait_until: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+        max_5xx_retries: Optional[int] = None,
     ) -> StepExecutionResult:
         """Execute a single PlannedStep on the target session's real Chromium page."""
         return await self._run_pw(
@@ -1224,6 +1226,8 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 approved=approved,
                 instruction=instruction,
                 wait_until=wait_until,
+                timeout_ms=timeout_ms,
+                max_5xx_retries=max_5xx_retries,
             )
         )
 
@@ -1234,6 +1238,8 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         approved: bool = False,
         instruction: str = "",
         wait_until: Optional[str] = None,
+        timeout_ms: Optional[int] = None,
+        max_5xx_retries: Optional[int] = None,
     ) -> StepExecutionResult:
         handle = self.get_session(session_id)
         if handle.status != "active":
@@ -1266,7 +1272,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         try:
             if step.action_type == "navigate":
                 url = step.target_description.strip()
-                nav_timeout = max(self.navigation_timeout_ms, 30000)
+                nav_timeout = timeout_ms if timeout_ms is not None else max(self.navigation_timeout_ms, 30000)
                 is_cross_website = (
                     wait_until == "commit"
                     or str(getattr(handle, "label", "") or "").startswith("Cross-Web ")
@@ -1377,7 +1383,8 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     else:
                         raise
                 if response is not None and response.status in (502, 503, 504):
-                    for retry_idx, backoff_s in enumerate((1.5, 3.0), start=1):
+                    retry_backoffs = (1.5,) if max_5xx_retries == 1 else (1.5, 3.0)
+                    for retry_idx, backoff_s in enumerate(retry_backoffs, start=1):
                         if initial_wait_until == "commit":
                             try:
                                 await page.wait_for_load_state("domcontentloaded", timeout=3000)
@@ -1421,6 +1428,10 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     if response.status == 403:
                         raise BrowserActionError(
                             f"Access restricted / blocked by retailer ('{url}' returned HTTP 403)"
+                        )
+                    if response.status == 429:
+                        raise BrowserActionError(
+                            f"Access rate-limited by retailer (HTTP 429). Product details could not be verified. ({url})"
                         )
                     raise BrowserActionError(
                         f"Navigation to '{url}' returned HTTP {response.status}"
@@ -1803,6 +1814,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         site_url: str,
         search_query: str,
         keywords: List[str],
+        stage_logs: Optional[List[str]] = None,
     ) -> StructuredExtractionResult:
         """Search a site for an exact product, open its product page, and extract price/details."""
         return await self._run_pw(
@@ -1811,6 +1823,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 site_url=site_url,
                 search_query=search_query,
                 keywords=keywords,
+                stage_logs=stage_logs,
             )
         )
 
@@ -1821,6 +1834,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         site_url: str,
         search_query: str,
         keywords: List[str],
+        stage_logs: Optional[List[str]] = None,
     ) -> StructuredExtractionResult:
         from app.services.cross_website import (
             is_individual_product_url,
@@ -2017,6 +2031,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 except Exception:
                     return []
 
+            t_collect = time.perf_counter()
             raw_links = await _collect_candidate_links()
 
             def _pick_best_product_url(links: List[Dict[str, str]]) -> Optional[str]:
@@ -2038,6 +2053,11 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 return best_u
 
             best_url = _pick_best_product_url(raw_links)
+            if stage_logs is not None:
+                stage_logs.append(
+                    f"Search link extraction on {site_label}: {len(raw_links)} link(s) scanned, "
+                    f"match={'found' if best_url else 'none'} ({int((time.perf_counter() - t_collect) * 1000)}ms)"
+                )
 
             # Fallback to direct search URL (page 1, then page 2) if homepage search input failed or returned no matching product
             if not best_url and ("flipkart." in site_label or "amazon." in site_label):
@@ -2053,8 +2073,9 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     candidate_search_urls.append(base_search)
                 candidate_search_urls.append(f"{base_search}&page=2")
 
-                page1_loaded = False
+                page1_loaded = "/s?" in current_url.lower() or "/search?" in current_url.lower()
                 for search_url_try in candidate_search_urls:
+                    t_search_nav = time.perf_counter()
                     try:
                         await self._execute_step_impl(
                             session_id=session_id,
@@ -2067,11 +2088,23 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                             ),
                             approved=True,
                             wait_until="commit",
+                            timeout_ms=15000,
+                            max_5xx_retries=1,
                         )
-                    except BrowserActionError:
+                    except BrowserActionError as search_nav_exc:
+                        if stage_logs is not None:
+                            stage_logs.append(
+                                f"Search fallback navigation failed for '{search_url_try}' "
+                                f"({int((time.perf_counter() - t_search_nav) * 1000)}ms): {search_nav_exc.message}"
+                            )
                         if page1_loaded and "&page=2" in search_url_try:
                             break
                         raise
+                    if stage_logs is not None:
+                        stage_logs.append(
+                            f"Search fallback navigation '{search_url_try}' completed "
+                            f"({int((time.perf_counter() - t_search_nav) * 1000)}ms)"
+                        )
                     page = handle.page
                     if "amazon." in site_label:
                         try:
@@ -2152,6 +2185,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             except Exception:
                 pass
 
+            t_pdp_nav = time.perf_counter()
             nav_res = await self._execute_step_impl(
                 session_id=session_id,
                 step=PlannedStep(
@@ -2163,22 +2197,36 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 ),
                 approved=True,
                 wait_until="commit",
+                timeout_ms=15000,
+                max_5xx_retries=1,
             )
             if nav_res.status != "completed":
                 raise BrowserActionError(
                     nav_res.error_message or f"Failed to open product page on {site_label}."
                 )
+            if stage_logs is not None:
+                stage_logs.append(
+                    f"Product-detail page navigation on {site_label} completed "
+                    f"({int((time.perf_counter() - t_pdp_nav) * 1000)}ms): {best_url}"
+                )
             page = handle.page
             try:
-                await page.wait_for_load_state("domcontentloaded", timeout=6000)
+                await page.wait_for_load_state("domcontentloaded", timeout=5000)
             except PlaywrightTimeoutError:
                 pass
-            await asyncio.sleep(0.4)
+            await asyncio.sleep(0.3)
 
         # 2. Extract product fields using site-specific selectors + universal fallbacks with bounded retries
-        return await self._extract_pdp_record_from_page(
+        t_ext = time.perf_counter()
+        ext_res = await self._extract_pdp_record_from_page(
             page, site_url=current_url, max_attempts=2
         )
+        if stage_logs is not None:
+            stage_logs.append(
+                f"Product information extraction on {site_label} completed "
+                f"({int((time.perf_counter() - t_ext) * 1000)}ms)"
+            )
+        return ext_res
 
     async def _extract_pdp_record_from_page(
         self,
@@ -2203,11 +2251,11 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     if await loc.count() == 0:
                         continue
                     if sel.startswith("meta"):
-                        val = (await loc.get_attribute("content") or "").strip()
+                        val = (await loc.get_attribute("content", timeout=2000) or "").strip()
                     else:
-                        val = re.sub(r"\s+", " ", (await loc.inner_text() or "").strip())
+                        val = re.sub(r"\s+", " ", (await loc.inner_text(timeout=2000) or "").strip())
                         if not val and (allow_hidden_text or ".a-offscreen" in sel or "[itemprop=" in sel):
-                            val = re.sub(r"\s+", " ", (await loc.text_content() or "").strip())
+                            val = re.sub(r"\s+", " ", (await loc.text_content(timeout=2000) or "").strip())
                     if val:
                         return val
                 except Exception:
