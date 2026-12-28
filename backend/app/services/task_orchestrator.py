@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime, timezone
 import json
 import logging
@@ -27,6 +28,7 @@ from app.services.browser_engine import (
     BrowserActionError,
     BrowserEngineError,
     BrowserSessionNotFoundError,
+    BrowserTimeoutError,
     PlaywrightBrowserEngine,
     StepExecutionResult,
 )
