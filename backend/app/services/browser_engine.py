@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import logging
 import os
+from pathlib import Path
 import re
 import socket
 import sys
@@ -297,6 +298,71 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             return await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(coro, loop))
         return await coro
 
+    @staticmethod
+    def _find_linux_chromium_executable(
+        bundled_path: Optional[str],
+        headless: bool,
+    ) -> Optional[str]:
+        """
+        Discover Playwright Chromium or system Chromium on Linux without ever
+        falling back to Windows/Edge channels.
+        """
+        import shutil
+
+        if bundled_path and os.path.exists(bundled_path):
+            return bundled_path
+
+        cache_roots: List[Path] = []
+        env_pw_path = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+        if env_pw_path and env_pw_path != "0":
+            cache_roots.append(Path(env_pw_path))
+        try:
+            import playwright as _pw_pkg
+
+            local_browsers = (
+                Path(_pw_pkg.__file__).resolve().parent
+                / "driver"
+                / "package"
+                / ".local-browsers"
+            )
+            cache_roots.append(local_browsers)
+        except Exception:
+            pass
+        cache_roots.extend(
+            [
+                Path("/opt/render/.cache/ms-playwright"),
+                Path("/opt/render/project/src/.pw-browsers"),
+                Path.home() / ".cache" / "ms-playwright",
+                Path("/root/.cache/ms-playwright"),
+                Path("/tmp/ms-playwright"),
+            ]
+        )
+
+        patterns = (
+            [
+                "chromium_headless_shell-*/chrome-linux*/headless_shell",
+                "chromium-*/chrome-linux*/headless_shell",
+                "chromium-*/chrome-linux*/chrome",
+            ]
+            if headless
+            else ["chromium-*/chrome-linux*/chrome"]
+        )
+
+        for root in cache_roots:
+            if not root.is_dir():
+                continue
+            for pat in patterns:
+                matches = sorted(root.glob(pat), reverse=True)
+                for candidate in matches:
+                    if candidate.is_file():
+                        return str(candidate)
+
+        return (
+            shutil.which("chromium")
+            or shutil.which("chromium-browser")
+            or shutil.which("google-chrome")
+        )
+
     async def start(self) -> None:
         """Start Playwright and launch Chromium (bundled, or system Chrome/Edge fallback)."""
         await self._run_pw(self._start_impl())
@@ -316,29 +382,51 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                 launch_args.extend(["--no-sandbox", "--disable-dev-shm-usage"])
 
             bundled_path = self._playwright.chromium.executable_path
-            if bundled_path and os.path.exists(bundled_path):
+            if sys.platform != "win32":
+                exe_path = self._find_linux_chromium_executable(bundled_path, self.headless)
+                if not exe_path:
+                    raise BrowserCrashError(
+                        "Playwright Chromium executable is missing on Linux "
+                        f"(checked bundled='{bundled_path}', "
+                        f"PLAYWRIGHT_BROWSERS_PATH='{os.environ.get('PLAYWRIGHT_BROWSERS_PATH', '')}', "
+                        "/opt/render/.cache/ms-playwright, and system PATH). "
+                        "On Render, set PLAYWRIGHT_BROWSERS_PATH=0 so build-time "
+                        "'playwright install chromium' persists into runtime."
+                    )
+                try:
+                    if bundled_path and exe_path == bundled_path:
+                        self._browser = await self._playwright.chromium.launch(
+                            headless=self.headless, args=launch_args
+                        )
+                    else:
+                        logger.info("Launching Linux Chromium from discovered path: %s", exe_path)
+                        self._browser = await self._playwright.chromium.launch(
+                            executable_path=exe_path,
+                            headless=self.headless,
+                            args=launch_args,
+                        )
+                except PlaywrightError as launch_exc:
+                    err_s = str(launch_exc)
+                    if any(
+                        tok in err_s.lower()
+                        for tok in (
+                            "shared libraries",
+                            "missing dependencies",
+                            "libnss",
+                            "libatk",
+                            "libgbm",
+                            "libasound",
+                        )
+                    ):
+                        raise BrowserCrashError(
+                            f"Chromium binary found at '{exe_path}' but Linux shared libraries are missing: {launch_exc}. "
+                            "Install system dependencies (e.g., 'playwright install-deps chromium' or Playwright Docker image)."
+                        ) from launch_exc
+                    raise
+            elif bundled_path and os.path.exists(bundled_path):
                 self._browser = await self._playwright.chromium.launch(
                     headless=self.headless, args=launch_args
                 )
-            elif sys.platform != "win32":
-                import shutil
-
-                sys_browser = (
-                    shutil.which("chromium")
-                    or shutil.which("chromium-browser")
-                    or shutil.which("google-chrome")
-                )
-                if sys_browser:
-                    self._browser = await self._playwright.chromium.launch(
-                        executable_path=sys_browser,
-                        headless=self.headless,
-                        args=launch_args,
-                    )
-                else:
-                    raise BrowserCrashError(
-                        "Playwright Chromium executable is missing on Linux. "
-                        "Run 'playwright install --with-deps chromium' during build."
-                    )
             else:
                 try:
                     self._browser = await self._playwright.chromium.launch(
@@ -1112,59 +1200,64 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                         await page.evaluate("window.scrollBy(0, 600)")
 
             elif step.action_type == "extract":
-                if instruction:
-                    structured_extraction = await extract_structured_universal(
-                        page,
-                        step.target_description,
-                        instruction=instruction,
-                        wait_timeout_ms=min(self.action_timeout_ms, 3000),
-                    )
-                    if not structured_extraction.records:
-                        from app.services.cross_website import is_individual_product_url
+                extract_timeout_ms = max(self.action_timeout_ms, 10000)
+                page.set_default_timeout(extract_timeout_ms)
+                try:
+                    if instruction:
+                        structured_extraction = await extract_structured_universal(
+                            page,
+                            step.target_description,
+                            instruction=instruction,
+                            wait_timeout_ms=extract_timeout_ms,
+                        )
+                        if not structured_extraction.records:
+                            from app.services.cross_website import is_individual_product_url
 
-                        if is_individual_product_url(page.url or ""):
-                            try:
-                                structured_extraction = await self._extract_pdp_record_from_page(
-                                    page, site_url=page.url or "", max_attempts=2
-                                )
-                                recovery_notes.append(
-                                    f"Recovered product extraction on '{page.url}' using site-specific PDP fallback after empty selector '{step.target_description}'"
-                                )
-                            except BrowserEngineError:
-                                pass
-                    if (
-                        not structured_extraction.records
-                        and self.stagehand_assistant.is_available()
-                        and (page.url or "").lower().startswith(("http://", "https://"))
-                        and "/sorry/" not in (page.url or "").lower()
-                    ):
-                        sh_items = await self.stagehand_assistant.intelligent_extract(
-                            page.url,
-                            instruction,
-                            headless=self.headless,
-                            cdp_url=self._cdp_url,
-                        )
-                        if sh_items:
-                            req_cnt = structured_extraction.requested_count
-                            if req_cnt and req_cnt > 0:
-                                sh_items = sh_items[:req_cnt]
-                            structured_extraction = StructuredExtractionResult(
-                                type="product" if any(i.get("price") for i in sh_items) else "generic",
-                                records=sh_items,
-                                total_extracted=len(sh_items),
-                                requested_count=req_cnt,
+                            if is_individual_product_url(page.url or ""):
+                                try:
+                                    structured_extraction = await self._extract_pdp_record_from_page(
+                                        page, site_url=page.url or "", max_attempts=2
+                                    )
+                                    recovery_notes.append(
+                                        f"Recovered product extraction on '{page.url}' using site-specific PDP fallback after empty selector '{step.target_description}'"
+                                    )
+                                except BrowserEngineError:
+                                    pass
+                        if (
+                            not structured_extraction.records
+                            and self.stagehand_assistant.is_available()
+                            and (page.url or "").lower().startswith(("http://", "https://"))
+                            and "/sorry/" not in (page.url or "").lower()
+                        ):
+                            sh_items = await self.stagehand_assistant.intelligent_extract(
+                                page.url,
+                                instruction,
+                                headless=self.headless,
+                                cdp_url=self._cdp_url,
                             )
-                    if not structured_extraction.records:
-                        raise BrowserActionError(
-                            f"No content extracted for target: '{step.target_description}'"
-                        )
-                    extracted = structured_extraction.records
-                else:
-                    extracted = await extract_universal(page, step.target_description)
-                    if not extracted:
-                        raise BrowserActionError(
-                            f"No content extracted for target: '{step.target_description}'"
-                        )
+                            if sh_items:
+                                req_cnt = structured_extraction.requested_count
+                                if req_cnt and req_cnt > 0:
+                                    sh_items = sh_items[:req_cnt]
+                                structured_extraction = StructuredExtractionResult(
+                                    type="product" if any(i.get("price") for i in sh_items) else "generic",
+                                    records=sh_items,
+                                    total_extracted=len(sh_items),
+                                    requested_count=req_cnt,
+                                )
+                        if not structured_extraction.records:
+                            raise BrowserActionError(
+                                f"No content extracted for target: '{step.target_description}'"
+                            )
+                        extracted = structured_extraction.records
+                    else:
+                        extracted = await extract_universal(page, step.target_description)
+                        if not extracted:
+                            raise BrowserActionError(
+                                f"No content extracted for target: '{step.target_description}'"
+                            )
+                finally:
+                    page.set_default_timeout(self.action_timeout_ms)
 
             elif step.action_type in ("verify", "assert"):
                 locator = await self._resolve_locator(

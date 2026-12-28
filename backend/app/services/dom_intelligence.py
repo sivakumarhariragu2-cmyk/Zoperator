@@ -858,6 +858,125 @@ async def detect_and_extract_repeated_cards(
     return await extract_cards_from_container_selector(page, card_selector, max_items=max_items)
 
 
+async def _extract_independent_sections(
+    page: Page,
+    target: str,
+    max_items: int = 8,
+) -> Optional[List[Dict[str, Any]]]:
+    """
+    When target is a combined multi-part selector (e.g. 'h1, #mw-content-text p, ul li'),
+    extract title, introduction paragraphs, and list items independently without waiting
+    on a single combined selector, preserving all fields that succeed.
+    """
+    sub_selectors = [s.strip() for s in target.split(",") if s.strip()]
+    if len(sub_selectors) <= 1:
+        return None
+
+    record: Dict[str, Any] = {}
+    excluded_containers = (
+        'nav, aside, header, footer, [role="navigation"], [role="banner"], '
+        '[role="complementary"], #vector-appearance, .vector-appearance, '
+        '.vector-pinnable-element, .sidebar, .mw-sidebar, .mw-notice, #siteNotice, '
+        '.infobox, .navbox, .hatnote, .ambox, .toc, .mw-indicators, .mw-editsection'
+    )
+
+    # 1. Extract title independently
+    title_sels = [s for s in sub_selectors if re.search(r"\b(h1|firstheading|title)\b", s, re.IGNORECASE)]
+    for sel in title_sels or ["h1", "#firstHeading"]:
+        try:
+            val = await page.evaluate(
+                """(s) => {
+                    const el = document.querySelector(s);
+                    return el && el.innerText ? el.innerText.replace(/\\s+/g, ' ').trim() : '';
+                }""",
+                sel,
+            )
+            if val:
+                record["title"] = val
+                break
+        except PlaywrightError:
+            continue
+
+    # 2. Extract introduction paragraphs independently
+    para_sels = [s for s in sub_selectors if re.search(r"(?:^|[\s>])p(?::[^\s>]+)?\s*$", s, re.IGNORECASE)]
+    for sel in para_sels:
+        try:
+            paras = await page.evaluate(
+                """({ sel, excluded, lim }) => {
+                    const els = Array.from(document.querySelectorAll(sel));
+                    const out = [];
+                    for (const el of els) {
+                        if (el.closest(excluded)) continue;
+                        const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (txt.length >= 25) {
+                            out.push(txt);
+                            if (out.length >= lim) break;
+                        }
+                    }
+                    return out;
+                }""",
+                {"sel": sel, "excluded": excluded_containers, "lim": max_items},
+            )
+            if paras:
+                record["introduction"] = " ".join(paras[:3])
+                record["paragraphs"] = paras
+                break
+        except PlaywrightError:
+            continue
+
+    # 3. Extract list items independently
+    list_sels = [s for s in sub_selectors if re.search(r"(?:^|[\s>])li(?::[^\s>]+)?\s*$", s, re.IGNORECASE)]
+    for sel in list_sels:
+        try:
+            items = await page.evaluate(
+                """({ sel, excluded, lim }) => {
+                    const els = Array.from(document.querySelectorAll(sel));
+                    const out = [];
+                    for (const el of els) {
+                        if (el.closest(excluded)) continue;
+                        const txt = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+                        if (txt.length >= 3) {
+                            out.push(txt);
+                            if (out.length >= lim) break;
+                        }
+                    }
+                    return out;
+                }""",
+                {"sel": sel, "excluded": excluded_containers, "lim": max_items},
+            )
+            if items:
+                record["list_items"] = items
+                break
+        except PlaywrightError:
+            continue
+
+    # 4. Evaluate any remaining sub-selectors independently
+    handled = set(title_sels + para_sels + list_sels)
+    extra_texts: List[str] = []
+    for sel in sub_selectors:
+        if sel in handled:
+            continue
+        try:
+            vals = await page.evaluate(
+                """({ sel, lim }) => Array.from(document.querySelectorAll(sel))
+                    .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+                    .filter(Boolean)
+                    .slice(0, lim)""",
+                {"sel": sel, "lim": max_items},
+            )
+            extra_texts.extend(vals)
+        except PlaywrightError:
+            continue
+    if extra_texts and "summary" not in record:
+        record["summary"] = " ".join(extra_texts[:max_items])
+
+    if not record:
+        return None
+    if page.url:
+        record["url"] = page.url
+    return [record]
+
+
 async def extract_universal(
     page: Page,
     target: str,
@@ -878,6 +997,12 @@ async def extract_universal(
         records = await extract_table_records(page, selector="table", max_rows=20)
         if records:
             return records
+
+    # 1a. Independent multi-part extraction for combined selectors (title, intro paragraphs, list items)
+    if "," in cleaned:
+        section_records = await _extract_independent_sections(page, cleaned, max_items=max_items)
+        if section_records:
+            return section_records
 
     # 1b. Main article paragraph extraction (prioritize main content, exclude chrome/sidebars/notices)
     if re.search(r"(?:^|[\s>])p(?::[^\s>]+)?\s*$", lower):
@@ -931,8 +1056,22 @@ async def extract_universal(
         direct_count = 0
 
     if direct_count > 0:
-        # If the selector matches a table directly
-        tag_name = await page.locator(cleaned).first.evaluate("el => el.tagName.toLowerCase()")
+        # If the selector matches a table directly (instant DOM check via page.evaluate, avoiding Locator.evaluate waits)
+        tag_name = None
+        try:
+            tag_name = await page.evaluate(
+                """(sel) => {
+                    try {
+                        const el = document.querySelector(sel);
+                        return el ? el.tagName.toLowerCase() : null;
+                    } catch (e) {
+                        return null;
+                    }
+                }""",
+                cleaned,
+            )
+        except PlaywrightError:
+            tag_name = None
         if tag_name == "table":
             records = await extract_table_records(page, selector=cleaned, max_rows=20)
             if records:
@@ -1104,7 +1243,7 @@ async def extract_structured_universal(
     target: str,
     instruction: str = "",
     default_max_items: int = 5,
-    wait_timeout_ms: int = 2500,
+    wait_timeout_ms: int = 10000,
 ) -> StructuredExtractionResult:
     """
     Universal structured extraction:
@@ -1128,14 +1267,25 @@ async def extract_structured_universal(
                 break
             await asyncio.sleep(0.25)
 
-    # Check if extracting a table
+    # Check if extracting a table (instant DOM check via page.evaluate, avoiding Locator.evaluate waits)
     is_table = False
     try:
-        if cleaned.lower() == "table" or (
-            await page.locator(cleaned).count() > 0
-            and await page.locator(cleaned).first.evaluate("el => el.tagName.toLowerCase() === 'table'")
-        ):
+        if cleaned.lower() == "table":
             is_table = True
+        else:
+            is_table = bool(
+                await page.evaluate(
+                    """(sel) => {
+                        try {
+                            const el = document.querySelector(sel);
+                            return Boolean(el && el.tagName && el.tagName.toLowerCase() === 'table');
+                        } catch (e) {
+                            return false;
+                        }
+                    }""",
+                    cleaned,
+                )
+            )
     except PlaywrightError:
         pass
 
