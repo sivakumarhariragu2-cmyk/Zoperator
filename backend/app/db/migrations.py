@@ -24,6 +24,8 @@ REQUIRED_TABLES = frozenset(
         "documents",
         "browser_sessions",
         "gmail_tokens",
+        "users",
+        "generated_files",
     }
 )
 

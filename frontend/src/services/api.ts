@@ -1,4 +1,6 @@
 import type {
+  AuthTokenResponse,
+  AuthUser,
   BrowserSession,
   CrossWebsiteCompareInput,
   CrossWebsiteCompareResponse,
@@ -12,6 +14,7 @@ import type {
   DocumentSummary,
   DocumentTable,
   ExecutionMode,
+  GeneratedFileItem,
   GmailStatus,
   SaveTaskAsWorkflowInput,
   SystemHealth,
@@ -70,6 +73,26 @@ export class ZOperatorApiClient {
     this.wsBaseUrl = wsBaseUrl.replace(/\/+$/, '');
   }
 
+  public getAuthToken(): string | null {
+    try {
+      return localStorage.getItem('zoperator_auth_token');
+    } catch {
+      return null;
+    }
+  }
+
+  public setAuthToken(token: string | null): void {
+    try {
+      if (token) {
+        localStorage.setItem('zoperator_auth_token', token);
+      } else {
+        localStorage.removeItem('zoperator_auth_token');
+      }
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
   public updateEndpoints(baseUrl: string, wsBaseUrl: string) {
     this.baseUrl = baseUrl.replace(/\/+$/, '');
     this.wsBaseUrl = wsBaseUrl.replace(/\/+$/, '');
@@ -84,11 +107,13 @@ export class ZOperatorApiClient {
     const timer = window.setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const token = this.getAuthToken();
       const response = await fetch(`${this.baseUrl}${path}`, {
         ...options,
         signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
           ...(options.headers ?? {}),
         },
       });
@@ -135,7 +160,7 @@ export class ZOperatorApiClient {
         active_workers?: number;
         browser_pool_available?: number;
         database?: string;
-      }>('/api/health', { method: 'GET' }, 3000);
+      }>('/api/health', { method: 'GET' }, 20000);
 
       return {
         status: data.status === 'ok' ? 'connected' : 'error',
@@ -473,37 +498,60 @@ export class ZOperatorApiClient {
     ocrLang?: string,
     contentType?: 'mixed' | 'handwritten' | 'printed'
   ): Promise<DocumentDetail> {
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => controller.abort(), 95000);
-    const formData = new FormData();
-    formData.append('file', file);
     const params = new URLSearchParams();
     if (ocrLang) params.set('ocr_lang', ocrLang);
     if (contentType) params.set('content_type', contentType);
     const qs = params.toString();
     const query = qs ? `?${qs}` : '';
+    const timeoutMs = 120000;
 
-    try {
-      // Do NOT set Content-Type manually so browser injects multipart/form-data boundary
-      const response = await fetch(`${this.baseUrl}/api/documents/upload${query}`, {
-        method: 'POST',
-        body: formData,
-        signal: controller.signal,
-      });
-      if (!response.ok) {
-        let detail = response.statusText;
-        try {
-          const body = (await response.json()) as { detail?: string };
-          if (body?.detail) detail = body.detail;
-        } catch {
-          // ignore non-json error body
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+      const formData = new FormData();
+      formData.append('file', file);
+
+      try {
+        // Do NOT set Content-Type manually so browser injects multipart/form-data boundary
+        const response = await fetch(`${this.baseUrl}/api/documents/upload${query}`, {
+          method: 'POST',
+          body: formData,
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          if (attempt === 0 && (response.status === 502 || response.status === 503 || response.status === 504)) {
+            await new Promise((resolve) => window.setTimeout(resolve, 2500));
+            continue;
+          }
+          let detail = response.statusText;
+          try {
+            const body = (await response.json()) as { detail?: string };
+            if (body?.detail) detail = body.detail;
+          } catch {
+            // ignore non-json error body
+          }
+          throw new ApiError(`Upload failed (${response.status})`, response.status, detail);
         }
-        throw new ApiError(`Upload failed (${response.status})`, response.status, detail);
+        return (await response.json()) as DocumentDetail;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw new ApiError(
+            `Upload timed out after ${Math.round(timeoutMs / 1000)}s`,
+            408,
+            'Document upload or OCR processing took too long. Please retry.'
+          );
+        }
+        if (attempt === 0 && err instanceof TypeError) {
+          await new Promise((resolve) => window.setTimeout(resolve, 2500));
+          continue;
+        }
+        throw err;
+      } finally {
+        window.clearTimeout(timer);
       }
-      return (await response.json()) as DocumentDetail;
-    } finally {
-      window.clearTimeout(timer);
     }
+
+    throw new ApiError('Upload failed', 503, 'Backend temporarily unavailable');
   }
 
   public async listDocuments(): Promise<DocumentSummary[]> {
@@ -607,6 +655,76 @@ export class ZOperatorApiClient {
       },
       60000
     );
+  }
+
+  public async register(payload: {
+    email: string;
+    password: string;
+    display_name?: string;
+  }): Promise<AuthTokenResponse> {
+    const res = await this.request<AuthTokenResponse>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    this.setAuthToken(res.accessToken);
+    return res;
+  }
+
+  public async login(payload: { email: string; password: string }): Promise<AuthTokenResponse> {
+    const res = await this.request<AuthTokenResponse>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+    this.setAuthToken(res.accessToken);
+    return res;
+  }
+
+  public async getMe(): Promise<AuthUser> {
+    return this.request<AuthUser>('/api/auth/me');
+  }
+
+  public logout(): void {
+    this.setAuthToken(null);
+  }
+
+  public async listGeneratedFiles(): Promise<GeneratedFileItem[]> {
+    return this.request<GeneratedFileItem[]>('/api/generated-files');
+  }
+
+  public async downloadGeneratedFile(fileId: string, filename: string): Promise<void> {
+    const token = this.getAuthToken();
+    const response = await fetch(
+      `${this.baseUrl}/api/generated-files/${encodeURIComponent(fileId)}/download`,
+      {
+        method: 'GET',
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      }
+    );
+    if (!response.ok) {
+      let detail = response.statusText;
+      try {
+        const body = (await response.json()) as { detail?: string };
+        if (body?.detail) detail = body.detail;
+      } catch {
+        // ignore non-json error body
+      }
+      throw new ApiError(`Download failed (${response.status})`, response.status, detail);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = filename || `generated_${fileId}.xlsx`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+  }
+
+  public async deleteGeneratedFile(fileId: string): Promise<void> {
+    await this.request<void>(`/api/generated-files/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+    });
   }
 
   public connectTaskStream(

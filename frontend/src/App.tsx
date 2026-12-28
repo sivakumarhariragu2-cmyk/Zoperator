@@ -7,6 +7,7 @@ import { CrossWebsiteView } from './components/views/CrossWebsiteView';
 import { DashboardView } from './components/views/DashboardView';
 import { DocumentIntelligenceView } from './components/views/DocumentIntelligenceView';
 import { ExecutionVerificationView } from './components/views/ExecutionVerificationView';
+import { GeneratedFilesView } from './components/views/GeneratedFilesView';
 import { ReportsHistoryView } from './components/views/ReportsHistoryView';
 import { TaskCentreView } from './components/views/TaskCentreView';
 import { WorkflowsView } from './components/views/WorkflowsView';
@@ -33,6 +34,8 @@ const ActiveWorkspace: React.FC = () => {
         return <DocumentIntelligenceView />;
       case 'cross-website':
         return <CrossWebsiteView />;
+      case 'generated-files':
+        return <GeneratedFilesView />;
       default:
         return <DashboardView />;
     }

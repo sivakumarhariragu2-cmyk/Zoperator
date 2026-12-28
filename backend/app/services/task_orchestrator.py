@@ -743,7 +743,30 @@ class TaskOrchestrator:
                         planned_step,
                         merged_structured=merged_structured,
                     )
-                except ExcelEngineError as exc:
+                    if planned_step.action_type == "excel_save":
+                        saved_path = self._task_excel_paths.get(task.id)
+                        if saved_path is not None:
+                            from app.services.generated_files import persist_generated_excel
+
+                            gen_file = persist_generated_excel(db, task, saved_path)
+                            if gen_file is not None:
+                                if not isinstance(merged_structured, dict):
+                                    merged_structured = {}
+                                merged_structured["generated_file"] = {
+                                    "id": gen_file.id,
+                                    "originalFilename": gen_file.original_filename,
+                                    "fileType": gen_file.file_type,
+                                    "sizeBytes": gen_file.size_bytes,
+                                    "storageStatus": gen_file.storage_status,
+                                    "createdAt": gen_file.created_at.isoformat(),
+                                }
+                                task.structured_results_json = dict(merged_structured)
+                                if gen_file.storage_status == "stored_supabase":
+                                    excel_note = (
+                                        f"Saved workbook '{gen_file.original_filename}' "
+                                        f"to persistent storage (Generated Files)."
+                                    )
+                except (ExcelEngineError, AppError) as exc:
                     elapsed = int((time.perf_counter() - started_perf) * 1000)
                     if db_step is not None:
                         db_step.status = "failed"

@@ -15,9 +15,11 @@ import {
 import { ApiError, apiClient } from '../services/api';
 import type {
   AppSettings,
+  AuthUser,
   BrowserSession,
   BrowserSessionDomSummary,
   ExecutionMode,
+  GeneratedFileItem,
   GmailStatus,
   NavSection,
   SaveTaskAsWorkflowInput,
@@ -87,7 +89,7 @@ interface OperatorContextValue {
   executionMode: ExecutionMode;
   setExecutionMode: (mode: ExecutionMode) => void;
   systemHealth: SystemHealth;
-  refreshConnection: () => Promise<void>;
+  refreshConnection: () => Promise<SystemHealth>;
   refreshData: () => Promise<void>;
   tasks: TaskRun[];
   busyTaskIds: Record<string, boolean>;
@@ -143,6 +145,17 @@ interface OperatorContextValue {
   dismissToast: (id: string) => void;
   pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
   gmailStatus: GmailStatus;
+  authUser: AuthUser | null;
+  authLoading: boolean;
+  loginUser: (email: string, password: string) => Promise<boolean>;
+  registerUser: (email: string, password: string, displayName?: string) => Promise<boolean>;
+  logoutUser: () => void;
+  generatedFiles: GeneratedFileItem[];
+  generatedFilesLoading: boolean;
+  generatedFilesError: string | null;
+  refreshGeneratedFiles: () => Promise<void>;
+  downloadGeneratedFile: (fileId: string, filename: string) => Promise<void>;
+  deleteGeneratedFile: (fileId: string) => Promise<void>;
   gmailBusy: boolean;
   refreshGmailStatus: () => Promise<void>;
   connectGmail: () => Promise<void>;
@@ -190,8 +203,15 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     message: null,
   });
   const [gmailBusy, setGmailBusy] = useState(false);
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authLoading, setAuthLoading] = useState(false);
+  const [generatedFiles, setGeneratedFiles] = useState<GeneratedFileItem[]>([]);
+  const [generatedFilesLoading, setGeneratedFilesLoading] = useState(false);
+  const [generatedFilesError, setGeneratedFilesError] = useState<string | null>(null);
 
   const previewTimersRef = useRef<number[]>([]);
+  const connectionPromiseRef = useRef<Promise<SystemHealth> | null>(null);
+  const mountedRef = useRef(true);
 
   const setTaskBusy = useCallback((taskId: string, busy: boolean) => {
     setBusyTaskIds((prev) => {
@@ -310,6 +330,142 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     }
   }, [pushToast, refreshGmailStatus]);
 
+  const refreshGeneratedFiles = useCallback(async () => {
+    if (!apiClient.getAuthToken()) {
+      setGeneratedFiles([]);
+      setGeneratedFilesError(null);
+      return;
+    }
+    setGeneratedFilesLoading(true);
+    setGeneratedFilesError(null);
+    try {
+      const files = await apiClient.listGeneratedFiles();
+      setGeneratedFiles(files);
+    } catch (err) {
+      setGeneratedFilesError(extractErrorMessage(err, 'Unable to load generated files'));
+    } finally {
+      setGeneratedFilesLoading(false);
+    }
+  }, []);
+
+  const refreshAuthSession = useCallback(async () => {
+    if (!apiClient.getAuthToken()) {
+      setAuthUser(null);
+      setGeneratedFiles([]);
+      return;
+    }
+    setAuthLoading(true);
+    try {
+      const me = await apiClient.getMe();
+      setAuthUser(me);
+      await refreshGeneratedFiles();
+    } catch {
+      apiClient.logout();
+      setAuthUser(null);
+      setGeneratedFiles([]);
+    } finally {
+      setAuthLoading(false);
+    }
+  }, [refreshGeneratedFiles]);
+
+  const loginUser = useCallback(
+    async (email: string, password: string): Promise<boolean> => {
+      setAuthLoading(true);
+      try {
+        const res = await apiClient.login({ email, password });
+        setAuthUser(res.user);
+        await refreshGeneratedFiles();
+        pushToast({
+          title: 'Signed In',
+          description: `Authenticated as ${res.user.email}`,
+          tone: 'emerald',
+        });
+        return true;
+      } catch (err) {
+        pushToast({
+          title: 'Sign In Failed',
+          description: extractErrorMessage(err, 'Invalid credentials'),
+          tone: 'rose',
+        });
+        return false;
+      } finally {
+        setAuthLoading(false);
+      }
+    },
+    [pushToast, refreshGeneratedFiles]
+  );
+
+  const registerUser = useCallback(
+    async (email: string, password: string, displayName?: string): Promise<boolean> => {
+      setAuthLoading(true);
+      try {
+        const res = await apiClient.register({
+          email,
+          password,
+          display_name: displayName,
+        });
+        setAuthUser(res.user);
+        await refreshGeneratedFiles();
+        pushToast({
+          title: 'Account Created',
+          description: `Signed in as ${res.user.email}`,
+          tone: 'emerald',
+        });
+        return true;
+      } catch (err) {
+        pushToast({
+          title: 'Registration Failed',
+          description: extractErrorMessage(err, 'Unable to create account'),
+          tone: 'rose',
+        });
+        return false;
+      } finally {
+        setAuthLoading(false);
+      }
+    },
+    [pushToast, refreshGeneratedFiles]
+  );
+
+  const logoutUser = useCallback(() => {
+    apiClient.logout();
+    setAuthUser(null);
+    setGeneratedFiles([]);
+    setGeneratedFilesError(null);
+    pushToast({ title: 'Signed Out', tone: 'neutral' });
+  }, [pushToast]);
+
+  const downloadGeneratedFile = useCallback(
+    async (fileId: string, filename: string) => {
+      try {
+        await apiClient.downloadGeneratedFile(fileId, filename);
+      } catch (err) {
+        pushToast({
+          title: 'Download Failed',
+          description: extractErrorMessage(err, 'Unable to download generated file'),
+          tone: 'rose',
+        });
+      }
+    },
+    [pushToast]
+  );
+
+  const deleteGeneratedFile = useCallback(
+    async (fileId: string) => {
+      try {
+        await apiClient.deleteGeneratedFile(fileId);
+        setGeneratedFiles((prev) => prev.filter((f) => f.id !== fileId));
+        pushToast({ title: 'File Deleted', tone: 'neutral' });
+      } catch (err) {
+        pushToast({
+          title: 'Delete Failed',
+          description: extractErrorMessage(err, 'Unable to delete generated file'),
+          tone: 'rose',
+        });
+      }
+    },
+    [pushToast]
+  );
+
   const refreshData = useCallback(async () => {
     const [remoteTasks, remoteWorkflows, remoteSessions] = await Promise.all([
       apiClient.listTasks().catch(() => null),
@@ -326,22 +482,53 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     }
   }, [pruneTerminatedInspections]);
 
-  const refreshConnection = useCallback(async () => {
-    setSystemHealth((prev) => ({ ...prev, status: 'connecting' }));
-    const health = await apiClient.checkHealth();
-    setSystemHealth(health);
-
-    if (health.status === 'connected') {
-      await refreshData();
-    } else {
-      // Only show preview session placeholder when offline and no real sessions exist
-      setSessions((prev) => (prev.some((s) => !s.isPreview) ? prev : [UI_PREVIEW_SESSION]));
+  const refreshConnection = useCallback(async (): Promise<SystemHealth> => {
+    if (connectionPromiseRef.current) {
+      return connectionPromiseRef.current;
     }
+
+    const runCheck = async (): Promise<SystemHealth> => {
+      setSystemHealth((prev) => ({ ...prev, status: 'connecting' }));
+      const retryDelaysMs = [2000, 4000];
+      let health = await apiClient.checkHealth();
+
+      for (const delayMs of retryDelaysMs) {
+        if (health.status === 'connected' || !mountedRef.current) {
+          break;
+        }
+        await new Promise((resolve) => window.setTimeout(resolve, delayMs));
+        if (!mountedRef.current) {
+          break;
+        }
+        health = await apiClient.checkHealth();
+      }
+
+      if (!mountedRef.current) {
+        return health;
+      }
+
+      setSystemHealth(health);
+      if (health.status === 'connected') {
+        await Promise.all([refreshData(), refreshAuthSession()]);
+      } else {
+        // Only show preview session placeholder when offline and no real sessions exist
+        setSessions((prev) => (prev.some((s) => !s.isPreview) ? prev : [UI_PREVIEW_SESSION]));
+      }
+      return health;
+    };
+
+    const promise = runCheck().finally(() => {
+      connectionPromiseRef.current = null;
+    });
+    connectionPromiseRef.current = promise;
+    return promise;
   }, [refreshData]);
 
   useEffect(() => {
+    mountedRef.current = true;
     void refreshConnection();
     return () => {
+      mountedRef.current = false;
       previewTimersRef.current.forEach((id) => window.clearTimeout(id));
     };
   }, [refreshConnection]);
@@ -540,6 +727,9 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
         await refreshData();
 
         if (updated.status === 'completed') {
+          if (apiClient.getAuthToken()) {
+            void refreshGeneratedFiles();
+          }
           pushToast({
             title: 'Task Completed',
             description: `Executed ${updated.steps.length} step(s) successfully.`,
@@ -587,7 +777,13 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       if (!trimmed) return;
       const chosenMode = mode ?? executionMode;
 
-      if (systemHealth.status === 'connected') {
+      let isConnected = systemHealth.status === 'connected';
+      if (!isConnected) {
+        const recovered = await refreshConnection();
+        isConnected = recovered.status === 'connected';
+      }
+
+      if (isConnected) {
         try {
           const created = await apiClient.createTask({
             prompt: trimmed,
@@ -640,6 +836,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     [
       executionMode,
       pushToast,
+      refreshConnection,
       runPreviewSimulation,
       runTask,
       settings.allowPreviewSimulation,
@@ -1386,10 +1583,32 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       refreshGmailStatus,
       connectGmail,
       disconnectGmail,
+      authUser,
+      authLoading,
+      loginUser,
+      registerUser,
+      logoutUser,
+      generatedFiles,
+      generatedFilesLoading,
+      generatedFilesError,
+      refreshGeneratedFiles,
+      downloadGeneratedFile,
+      deleteGeneratedFile,
     }),
     [
       activeSection,
+      authLoading,
+      authUser,
       commandDraft,
+      deleteGeneratedFile,
+      downloadGeneratedFile,
+      generatedFiles,
+      generatedFilesError,
+      generatedFilesLoading,
+      loginUser,
+      logoutUser,
+      refreshGeneratedFiles,
+      registerUser,
       executionMode,
       systemHealth,
       refreshConnection,

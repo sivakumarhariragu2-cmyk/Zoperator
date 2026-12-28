@@ -664,18 +664,45 @@ async def execute_task_continuation(
             db.refresh(new_task)
             return new_task
 
+        from app.services.generated_files import persist_generated_excel
+
+        try:
+            gen_file = persist_generated_excel(db, new_task, saved_path)
+        except Exception as exc:
+            msg = f"Failed to persist exported Excel workbook: {exc}"
+            new_task.status = "failed"
+            new_task.error_message = msg
+            new_task.completed_at = datetime.now(timezone.utc)
+            new_task.duration_ms = int((time.perf_counter() - started_perf) * 1000)
+            db.add(
+                TaskExecutionStep(
+                    task_id=new_task.id,
+                    step_index=1,
+                    action="excel_export",
+                    target=filename,
+                    status="failed",
+                    duration_ms=new_task.duration_ms,
+                    note=msg,
+                )
+            )
+            db.commit()
+            db.refresh(new_task)
+            return new_task
+
         data_row_count = max(0, len(rows) - 1)
         dur = int((time.perf_counter() - started_perf) * 1000)
+        is_supabase = gen_file is not None and gen_file.storage_status == "stored_supabase"
+        display_target = saved_path.name if is_supabase else str(saved_path)
         new_task.status = "completed"
-        new_task.target_url = str(saved_path)
+        new_task.target_url = display_target
         new_task.completed_at = datetime.now(timezone.utc)
         new_task.duration_ms = dur
         new_task.extracted_data_json = copy.deepcopy(records)
-        new_task.structured_results_json = StructuredExtractionResult(
+        structured_payload = StructuredExtractionResult(
             type="generic",
             records=[
                 {
-                    "file_path": str(saved_path),
+                    "file_path": display_target,
                     "rows_written": data_row_count,
                     "source_task_id": source_task.id,
                     "routing_mode": routing_mode,
@@ -683,13 +710,27 @@ async def execute_task_continuation(
             ],
             total_extracted=data_row_count,
         ).model_dump(mode="json")
+        if gen_file is not None:
+            structured_payload["generated_file"] = {
+                "id": gen_file.id,
+                "originalFilename": gen_file.original_filename,
+                "fileType": gen_file.file_type,
+                "sizeBytes": gen_file.size_bytes,
+                "storageStatus": gen_file.storage_status,
+                "createdAt": gen_file.created_at.isoformat(),
+            }
+        new_task.structured_results_json = structured_payload
         new_task.verifications_json = [
             {
                 "id": f"ver-{uuid.uuid4().hex[:8]}",
                 "label": f"Exported {data_row_count} record(s) to {saved_path.name}",
                 "type": "assertion",
                 "status": "passed",
-                "detail": f"Verified {len(rows)} row(s) in {saved_path}",
+                "detail": (
+                    f"Verified {len(rows)} row(s) in {saved_path.name} (saved to Generated Files)"
+                    if is_supabase
+                    else f"Verified {len(rows)} row(s) in {saved_path}"
+                ),
                 "confidence": 1.0,
                 "timestamp": now_iso,
             }

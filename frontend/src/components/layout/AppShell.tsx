@@ -4,6 +4,7 @@ import {
   Activity,
   ChevronDown,
   FileBarChart2,
+  FileSpreadsheet,
   FileText,
   GitBranch,
   Globe,
@@ -39,6 +40,7 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'execution-verification', label: 'Execution & Verification', icon: ShieldCheck },
   { id: 'reports-history', label: 'Reports & History', icon: FileBarChart2 },
   { id: 'document-intelligence', label: 'Document Intelligence', icon: FileText },
+  { id: 'generated-files', label: 'Generated Files', icon: FileSpreadsheet },
   { id: 'cross-website', label: 'Cross-Website Intelligence', icon: Layers },
 ];
 
@@ -56,6 +58,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     gmailBusy,
     connectGmail,
     disconnectGmail,
+    authUser,
+    logoutUser,
   } = useOperator();
 
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -290,8 +294,12 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                     <User className="h-3.5 w-3.5" />
                   </div>
                   <div className="hidden sm:block leading-tight">
-                    <div className="text-xs font-medium text-zinc-100">Operator</div>
-                    <div className="text-[10px] text-zinc-400">Workspace Admin</div>
+                    <div className="text-xs font-medium text-zinc-100">
+                      {authUser?.displayName || authUser?.email || 'Operator'}
+                    </div>
+                    <div className="text-[10px] text-zinc-400">
+                      {authUser ? 'Signed In' : 'Workspace Admin'}
+                    </div>
                   </div>
                   <ChevronDown className="h-3.5 w-3.5 text-zinc-400" />
                 </button>
@@ -326,6 +334,34 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
                           <Settings className="h-3.5 w-3.5 text-emerald-400" />
                           Settings & Engine Config
                         </button>
+
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setProfileMenuOpen(false);
+                            setActiveSection('generated-files');
+                          }}
+                          className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-zinc-200 transition-colors hover:bg-emerald-500/12 hover:text-emerald-200"
+                        >
+                          <FileSpreadsheet className="h-3.5 w-3.5 text-emerald-400" />
+                          {authUser ? 'Generated Files (Signed In)' : 'Sign In / Generated Files'}
+                        </button>
+
+                        {authUser && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setProfileMenuOpen(false);
+                              logoutUser();
+                            }}
+                            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-xs font-medium text-zinc-300 transition-colors hover:bg-rose-500/10 hover:text-rose-200"
+                          >
+                            <Unlink className="h-3.5 w-3.5 text-zinc-400" />
+                            Sign Out ({authUser.email})
+                          </button>
+                        )}
 
                         <button
                           type="button"

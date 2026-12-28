@@ -7,11 +7,13 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, selectinload
 
+from app.core.auth import get_optional_current_user
 from app.core.exceptions import NotFoundError
 from app.db.session import get_db
 from app.models.browser_session import BrowserSession
 from app.models.execution_log import ExecutionLog
 from app.models.task import Task, TaskExecutionStep
+from app.models.user import User
 from app.models.workflow import Workflow
 from app.schemas.plan import TaskExecutionPlan
 from app.schemas.task import (
@@ -83,6 +85,7 @@ async def create_task(
     payload: TaskCreate,
     db: Session = Depends(get_db),
     orchestrator: TaskOrchestrator = Depends(get_task_orchestrator),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ) -> Task:
     """Persist a newly submitted task; optionally run end-to-end if auto_run=True."""
     cleaned_prompt = payload.prompt.strip()
@@ -141,6 +144,7 @@ async def create_task(
         target_url=resolved_target_url,
         parent_task_id=selected_parent.id if selected_parent is not None else None,
         workflow_id=selected_parent.workflow_id if selected_parent is not None else None,
+        user_id=current_user.id if current_user is not None else None,
         error_message=initial_error,
         structured_results_json=initial_structured,
     )

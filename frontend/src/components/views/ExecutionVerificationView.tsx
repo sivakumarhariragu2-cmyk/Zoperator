@@ -73,6 +73,7 @@ export const ExecutionVerificationView: React.FC = () => {
     approveTask,
     cancelTask,
     pushToast,
+    downloadGeneratedFile,
   } = useOperator();
   const [replayingStep, setReplayingStep] = useState<number | null>(null);
   const [stepReplayError, setStepReplayError] = useState<string | null>(null);
@@ -505,6 +506,48 @@ export const ExecutionVerificationView: React.FC = () => {
                     pushToast({ title: label, tone: 'emerald' })
                   }
                 />
+
+                {(() => {
+                  const genFile = (
+                    activeTask.structuredResults as unknown as
+                      | Record<string, unknown>
+                      | undefined
+                  )?.generated_file as
+                    | { id?: string; originalFilename?: string; storageStatus?: string }
+                    | undefined;
+                  if (!genFile?.originalFilename) return null;
+                  return (
+                    <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2.5 text-xs">
+                      <div className="text-emerald-200">
+                        <span className="font-semibold">Saved Workbook:</span>{' '}
+                        {genFile.originalFilename}
+                      </div>
+                      <div className="flex items-center gap-2">
+                        {genFile.id && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              void downloadGeneratedFile(
+                                genFile.id as string,
+                                genFile.originalFilename as string
+                              )
+                            }
+                            className="rounded-lg border border-emerald-400/40 bg-emerald-500/20 px-2.5 py-1 font-semibold text-emerald-100 hover:bg-emerald-500/30"
+                          >
+                            Download
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setActiveSection('generated-files')}
+                          className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1 font-medium text-zinc-200 hover:bg-white/10"
+                        >
+                          Open Generated Files
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })()}
               </GlassCard>
             </div>
           </div>

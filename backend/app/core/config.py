@@ -103,6 +103,10 @@ class Settings(BaseSettings):
     supabase_service_role_key: str = ""
     supabase_storage_bucket: str = "zoperator-documents"
 
+    # Authentication (HMAC-SHA256 bearer tokens; secret via AUTH_SECRET_KEY in production)
+    auth_secret_key: str = ""
+    auth_token_ttl_hours: int = 72
+
     @field_validator("database_url", mode="before")
     @classmethod
     def normalize_database_url(cls, value: object) -> str:

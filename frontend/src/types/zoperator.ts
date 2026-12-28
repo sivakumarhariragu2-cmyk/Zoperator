@@ -6,7 +6,8 @@ export type NavSection =
   | 'execution-verification'
   | 'reports-history'
   | 'document-intelligence'
-  | 'cross-website';
+  | 'cross-website'
+  | 'generated-files';
 
 export type ConnectionState = 'connected' | 'connecting' | 'disconnected' | 'error';
 
@@ -488,4 +489,30 @@ export interface DocumentCompareResponse {
   keyChanges: string[];
   provider: string;
   model?: string | null;
+}
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  displayName?: string | null;
+  createdAt: string;
+}
+
+export interface AuthTokenResponse {
+  accessToken: string;
+  tokenType: string;
+  user: AuthUser;
+}
+
+export interface GeneratedFileItem {
+  id: string;
+  userId: string;
+  taskId?: string | null;
+  originalFilename: string;
+  fileType: string;
+  mimeType: string;
+  sizeBytes: number;
+  sha256: string;
+  storageStatus: string;
+  createdAt: string;
 }
