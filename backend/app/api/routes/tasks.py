@@ -20,6 +20,7 @@ from app.schemas.task import (
     ExecutionLogItem,
     TaskAnswersRequest,
     TaskApprovalRequest,
+    TaskAuthResumeResponse,
     TaskContinueRequest,
     TaskContinueResponse,
     TaskCreate,
@@ -317,6 +318,33 @@ async def run_task(
                 routing_mode=routing,
             )
     return await orchestrator.run_task(db, task)
+
+
+@router.post("/{task_id}/auth-status", response_model=TaskAuthResumeResponse)
+async def check_task_auth_status(
+    task_id: str,
+    db: Session = Depends(get_db),
+    orchestrator: TaskOrchestrator = Depends(get_task_orchestrator),
+    current_user: Optional[User] = Depends(get_optional_current_user),
+) -> TaskAuthResumeResponse:
+    """Check login completion on a paused session and resume automatically when authenticated."""
+    stmt = select(Task).options(selectinload(Task.steps)).where(Task.id == task_id)
+    task = db.scalar(stmt)
+    if task is None:
+        raise NotFoundError("Task", task_id)
+    if task.user_id and (current_user is None or current_user.id != task.user_id):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You do not have permission to access this task session.",
+        )
+    res = await orchestrator.check_and_resume_after_login(db, task)
+    return TaskAuthResumeResponse(
+        authenticated=res["authenticated"],
+        resumed=res["resumed"],
+        message=res["message"],
+        current_url=res.get("current_url"),
+        task=res["task"],
+    )
 
 
 def _is_cross_website_task(task: Task) -> bool:

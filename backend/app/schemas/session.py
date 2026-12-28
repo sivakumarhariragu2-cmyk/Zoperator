@@ -90,3 +90,13 @@ class CrossBrowserCheckResponse(CamelModel):
     url: str
     results: List[CrossBrowserEngineResult]
     checked_at: datetime
+
+
+class BrowserSessionInteractRequest(BaseModel):
+    """Direct user interaction forwarded to an active browser session (never logged/stored)."""
+
+    action: str = Field(..., min_length=1, max_length=16)  # click | type | key
+    x: Optional[float] = None
+    y: Optional[float] = None
+    text: Optional[str] = None
+    key: Optional[str] = None

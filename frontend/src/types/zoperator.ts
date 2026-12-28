@@ -15,6 +15,7 @@ export type TaskStatus =
   | 'queued'
   | 'planning'
   | 'awaiting_approval'
+  | 'login_required'
   | 'running'
   | 'paused'
   | 'completed'
@@ -40,7 +41,7 @@ export interface ExecutionStep {
   action: string;
   target?: string;
   selector?: string;
-  status: 'pending' | 'running' | 'completed' | 'failed' | 'awaiting_approval';
+  status: 'pending' | 'running' | 'completed' | 'failed' | 'awaiting_approval' | 'login_required';
   durationMs?: number;
   timestamp: string;
   note?: string;
@@ -179,6 +180,14 @@ export interface TaskContinueResult {
   parentTaskId: string;
   routingMode: string;
   status: TaskStatus;
+  task: TaskRun;
+}
+
+export interface TaskAuthResumeResult {
+  authenticated: boolean;
+  resumed: boolean;
+  message: string;
+  currentUrl?: string | null;
   task: TaskRun;
 }
 

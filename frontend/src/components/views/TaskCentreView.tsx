@@ -28,6 +28,7 @@ const STATUS_TABS: { id: StatusFilter; label: string }[] = [
   { id: 'queued', label: 'Queued' },
   { id: 'running', label: 'Running' },
   { id: 'awaiting_approval', label: 'Approval' },
+  { id: 'login_required', label: 'Login Required' },
   { id: 'completed', label: 'Completed' },
   { id: 'failed', label: 'Failed' },
   { id: 'cancelled', label: 'Cancelled' },
@@ -134,6 +135,7 @@ export const TaskCentreView: React.FC = () => {
       case 'failed':
         return 'rose';
       case 'awaiting_approval':
+      case 'login_required':
       case 'paused':
         return 'amber';
       default:

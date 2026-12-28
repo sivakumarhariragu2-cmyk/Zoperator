@@ -11,6 +11,7 @@ from app.models.browser_session import BrowserSession
 from app.schemas.session import (
     BrowserEngineInfoResponse,
     BrowserSessionCreate,
+    BrowserSessionInteractRequest,
     BrowserSessionNavigateRequest,
     BrowserSessionResponse,
     BrowserSessionScreenshotResponse,
@@ -291,6 +292,44 @@ async def capture_session_screenshot(
 
     try:
         shot = await engine.capture_screenshot(session_id)
+    except BrowserSessionNotFoundError as exc:
+        if record.status in ("active", "paused"):
+            record.status = "terminated"
+            record.last_heartbeat = datetime.now(timezone.utc)
+            db.commit()
+        raise AppError(
+            f"Browser session '{session_id}' is not active; start a new session.",
+            status.HTTP_409_CONFLICT,
+        ) from exc
+
+    record.current_url = shot["current_url"]
+    record.page_title = shot["page_title"]
+    record.last_heartbeat = shot["captured_at"]
+    db.commit()
+    return BrowserSessionScreenshotResponse(**shot)
+
+
+@router.post("/{session_id}/interact", response_model=BrowserSessionScreenshotResponse)
+async def interact_with_session(
+    session_id: str,
+    payload: BrowserSessionInteractRequest,
+    db: Session = Depends(get_db),
+    engine: PlaywrightBrowserEngine = Depends(get_browser_engine),
+) -> BrowserSessionScreenshotResponse:
+    """Forward direct user interaction (click/type/key) to an active session without storing credentials."""
+    record = db.get(BrowserSession, session_id)
+    if record is None:
+        raise NotFoundError("BrowserSession", session_id)
+
+    try:
+        shot = await engine.interact_session(
+            session_id,
+            action=payload.action,
+            x=payload.x,
+            y=payload.y,
+            text=payload.text,
+            key=payload.key,
+        )
     except BrowserSessionNotFoundError as exc:
         if record.status in ("active", "paused"):
             record.status = "terminated"

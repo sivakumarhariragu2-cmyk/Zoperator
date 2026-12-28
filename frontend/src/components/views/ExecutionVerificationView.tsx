@@ -7,10 +7,13 @@ import {
   ChevronRight,
   Clock,
   Database,
+  KeyRound,
   Loader2,
+  Lock,
   Play,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Square,
   Terminal,
@@ -18,7 +21,7 @@ import {
 } from 'lucide-react';
 import { useOperator } from '../../context/OperatorContext';
 import { ApiError, apiClient } from '../../services/api';
-import type { TaskLogsResponse, TaskRun } from '../../types/zoperator';
+import type { BrowserSessionScreenshot, TaskLogsResponse, TaskRun } from '../../types/zoperator';
 import { StructuredResultsPanel } from '../results/StructuredResultsPanel';
 import { EmptyState } from '../ui/EmptyState';
 import { GlassCard } from '../ui/GlassCard';
@@ -71,6 +74,9 @@ export const ExecutionVerificationView: React.FC = () => {
     runTask,
     replayTaskStep,
     approveTask,
+    checkTaskAuthStatus,
+    screenshotSession,
+    interactSession,
     cancelTask,
     pushToast,
     downloadGeneratedFile,
@@ -81,6 +87,13 @@ export const ExecutionVerificationView: React.FC = () => {
   const [logsData, setLogsData] = useState<TaskLogsResponse | null>(null);
   const [logsLoading, setLogsLoading] = useState(false);
   const [logsError, setLogsError] = useState<string | null>(null);
+  const [loginScreenshot, setLoginScreenshot] = useState<BrowserSessionScreenshot | null>(null);
+  const [loginPreviewLoading, setLoginPreviewLoading] = useState(false);
+  const [loginInteracting, setLoginInteracting] = useState(false);
+  const [loginChecking, setLoginChecking] = useState(false);
+  const [loginInputText, setLoginInputText] = useState('');
+  const [maskLoginInput, setMaskLoginInput] = useState(true);
+  const [loginFeedback, setLoginFeedback] = useState<string | null>(null);
 
   const LOGS_PAGE_SIZE = 20;
 
@@ -118,6 +131,131 @@ export const ExecutionVerificationView: React.FC = () => {
     }
     void loadTaskLogs(activeTask.id, 0);
   }, [activeTask?.id, activeTask?.isPreview, isBackendConnected, loadTaskLogs]);
+
+  const handleRefreshLoginPreview = useCallback(async () => {
+    if (!activeTask?.sessionId || !isBackendConnected) return;
+    setLoginPreviewLoading(true);
+    try {
+      const shot = await screenshotSession(activeTask.sessionId);
+      if (shot) {
+        setLoginScreenshot(shot);
+      }
+    } finally {
+      setLoginPreviewLoading(false);
+    }
+  }, [activeTask?.sessionId, isBackendConnected, screenshotSession]);
+
+  const handleCheckAuthNow = useCallback(async () => {
+    if (!activeTask || !isBackendConnected) return;
+    setLoginChecking(true);
+    try {
+      const res = await checkTaskAuthStatus(activeTask.id);
+      if (res) {
+        setLoginFeedback(res.message);
+        if (!res.resumed && activeTask.sessionId) {
+          const shot = await screenshotSession(activeTask.sessionId);
+          if (shot) setLoginScreenshot(shot);
+        }
+      }
+    } finally {
+      setLoginChecking(false);
+    }
+  }, [activeTask, checkTaskAuthStatus, isBackendConnected, screenshotSession]);
+
+  useEffect(() => {
+    setLoginScreenshot(null);
+    setLoginFeedback(null);
+    setLoginInputText('');
+    if (
+      !activeTask ||
+      activeTask.status !== 'login_required' ||
+      activeTask.isPreview ||
+      !isBackendConnected
+    ) {
+      return;
+    }
+
+    if (activeTask.sessionId) {
+      void handleRefreshLoginPreview();
+    }
+
+    let inFlight = false;
+    const timer = window.setInterval(() => {
+      if (inFlight) return;
+      inFlight = true;
+      void checkTaskAuthStatus(activeTask.id)
+        .then((res) => {
+          if (res && !res.resumed) {
+            setLoginFeedback(res.message);
+            if (activeTask.sessionId) {
+              void screenshotSession(activeTask.sessionId).then((shot) => {
+                if (shot) setLoginScreenshot(shot);
+              });
+            }
+          }
+        })
+        .finally(() => {
+          inFlight = false;
+        });
+    }, 3000);
+
+    return () => window.clearInterval(timer);
+  }, [
+    activeTask?.id,
+    activeTask?.status,
+    activeTask?.sessionId,
+    activeTask?.isPreview,
+    isBackendConnected,
+    checkTaskAuthStatus,
+    screenshotSession,
+    handleRefreshLoginPreview,
+  ]);
+
+  const handleScreenshotClick = async (e: React.MouseEvent<HTMLImageElement>) => {
+    if (!activeTask?.sessionId || !isBackendConnected || loginInteracting) return;
+    const img = e.currentTarget;
+    const rect = img.getBoundingClientRect();
+    if (!rect.width || !rect.height) return;
+    const scaleX = (img.naturalWidth || rect.width) / rect.width;
+    const scaleY = (img.naturalHeight || rect.height) / rect.height;
+    const x = Math.round((e.clientX - rect.left) * scaleX);
+    const y = Math.round((e.clientY - rect.top) * scaleY);
+    setLoginInteracting(true);
+    try {
+      const shot = await interactSession(activeTask.sessionId, { action: 'click', x, y });
+      if (shot) setLoginScreenshot(shot);
+    } finally {
+      setLoginInteracting(false);
+    }
+  };
+
+  const handleSendLoginInput = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeTask?.sessionId || !loginInputText || loginInteracting) return;
+    const valueToSend = loginInputText;
+    setLoginInputText('');
+    setLoginInteracting(true);
+    try {
+      const shot = await interactSession(activeTask.sessionId, {
+        action: 'type',
+        text: valueToSend,
+      });
+      if (shot) setLoginScreenshot(shot);
+    } finally {
+      setLoginInteracting(false);
+    }
+  };
+
+  const handleSendLoginKey = async (key: string) => {
+    if (!activeTask?.sessionId || loginInteracting) return;
+    setLoginInteracting(true);
+    try {
+      const shot = await interactSession(activeTask.sessionId, { action: 'key', key });
+      if (shot) setLoginScreenshot(shot);
+    } finally {
+      setLoginInteracting(false);
+    }
+  };
   const orderedSteps = activeTask?.plan?.ordered_steps ?? [];
   const hasStoredPlan = Boolean(activeTask && !activeTask.isPreview && orderedSteps.length > 0);
   const canReplaySteps =
@@ -188,6 +326,125 @@ export const ExecutionVerificationView: React.FC = () => {
         </GlassCard>
       ) : (
         <div className="space-y-6">
+          {/* Login Required Banner if paused for user authentication */}
+          {activeTask.status === 'login_required' && (
+            <GlassCard elevated className="p-4 border-amber-400/40 space-y-4">
+              <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                <div className="flex items-start gap-3">
+                  <Lock className="mt-0.5 h-5 w-5 shrink-0 text-amber-300" />
+                  <div>
+                    <div className="text-sm font-semibold text-white">
+                      Login Required (Step {activeTask.pendingApprovalStep ?? '—'})
+                    </div>
+                    <p className="mt-0.5 text-xs text-zinc-300">
+                      {loginFeedback ??
+                        activeTask.errorMessage ??
+                        'Website authentication is required. Complete login, OTP, or CAPTCHA directly in the browser session below. Z-Operator never stores your password and will automatically resume once authenticated.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex shrink-0 flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={loginPreviewLoading || !activeTask.sessionId}
+                    onClick={() => void handleRefreshLoginPreview()}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.08] disabled:opacity-40"
+                  >
+                    <RefreshCw className={`h-3.5 w-3.5 ${loginPreviewLoading ? 'animate-spin' : ''}`} />
+                    Refresh Preview
+                  </button>
+                  <button
+                    type="button"
+                    disabled={loginChecking || isBusy}
+                    onClick={() => void handleCheckAuthNow()}
+                    className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-500 px-3.5 py-2 text-xs font-semibold text-zinc-950 hover:bg-emerald-400 disabled:opacity-40"
+                  >
+                    {loginChecking ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <KeyRound className="h-3.5 w-3.5" />
+                    )}
+                    Check Login & Resume
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void cancelTask(activeTask.id)}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs font-medium text-rose-300 hover:bg-rose-500/20 disabled:opacity-40"
+                  >
+                    <Square className="h-3.5 w-3.5" />
+                    Cancel
+                  </button>
+                </div>
+              </div>
+
+              {activeTask.sessionId && (
+                <div className="rounded-xl border border-white/10 bg-black/40 p-3 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-400">
+                    <span>
+                      Session: <span className="font-mono text-zinc-200">{activeTask.sessionId}</span>
+                      {loginScreenshot?.currentUrl ? ` · ${loginScreenshot.currentUrl}` : ''}
+                    </span>
+                    <span className="text-emerald-300/90">
+                      Click any field in the preview, then type below (auto-checks every 3s)
+                    </span>
+                  </div>
+
+                  {loginScreenshot ? (
+                    <div className="overflow-hidden rounded-lg border border-white/10 bg-zinc-950">
+                      <img
+                        src={`data:${loginScreenshot.mimeType};base64,${loginScreenshot.imageBase64}`}
+                        alt="Interactive browser login session"
+                        onClick={(e) => void handleScreenshotClick(e)}
+                        className="w-full max-h-[420px] object-contain cursor-crosshair select-none"
+                      />
+                    </div>
+                  ) : (
+                    <div className="flex h-40 items-center justify-center rounded-lg border border-dashed border-white/10 text-xs text-zinc-500">
+                      {loginPreviewLoading
+                        ? 'Loading live browser session...'
+                        : 'Click "Refresh Preview" to view the live login page.'}
+                    </div>
+                  )}
+
+                  <form onSubmit={(e) => void handleSendLoginInput(e)} className="flex flex-wrap items-center gap-2">
+                    <input
+                      type={maskLoginInput ? 'password' : 'text'}
+                      value={loginInputText}
+                      onChange={(e) => setLoginInputText(e.target.value)}
+                      placeholder="Type email, username, password, or OTP into focused field..."
+                      autoComplete="off"
+                      className="min-w-[220px] flex-1 rounded-xl border border-white/10 bg-[#0b0f0d] px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none focus:border-emerald-500/50"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setMaskLoginInput((v) => !v)}
+                      className="rounded-xl border border-white/10 bg-white/[0.04] px-2.5 py-2 text-[11px] text-zinc-300 hover:bg-white/[0.08]"
+                    >
+                      {maskLoginInput ? 'Show' : 'Hide'}
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={!loginInputText || loginInteracting}
+                      className="inline-flex items-center gap-1.5 rounded-xl bg-amber-400 px-3 py-2 text-xs font-semibold text-zinc-950 hover:bg-amber-300 disabled:opacity-40"
+                    >
+                      <Send className="h-3.5 w-3.5" />
+                      Send Text
+                    </button>
+                    <button
+                      type="button"
+                      disabled={loginInteracting}
+                      onClick={() => void handleSendLoginKey('Enter')}
+                      className="rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-zinc-200 hover:bg-white/[0.08] disabled:opacity-40"
+                    >
+                      Press Enter
+                    </button>
+                  </form>
+                </div>
+              )}
+            </GlassCard>
+          )}
+
           {/* Approval Gate Banner if paused */}
           {activeTask.status === 'awaiting_approval' && (
             <GlassCard elevated className="p-4 border-amber-400/35">
@@ -270,6 +527,7 @@ export const ExecutionVerificationView: React.FC = () => {
                             : activeTask.status === 'failed'
                             ? 'rose'
                             : activeTask.status === 'awaiting_approval' ||
+                              activeTask.status === 'login_required' ||
                               activeTask.status === 'partial_success'
                             ? 'amber'
                             : 'mint'
@@ -357,7 +615,7 @@ export const ExecutionVerificationView: React.FC = () => {
                       <div
                         key={step.id}
                         className={`rounded-xl border p-3.5 ${
-                          step.status === 'awaiting_approval'
+                          step.status === 'awaiting_approval' || step.status === 'login_required'
                             ? 'border-amber-400/35 bg-amber-400/[0.06]'
                             : step.status === 'failed'
                             ? 'border-rose-500/30 bg-rose-500/[0.05]'
@@ -372,7 +630,7 @@ export const ExecutionVerificationView: React.FC = () => {
                               <Loader2 className="h-4 w-4 animate-spin text-emerald-300" />
                             ) : step.status === 'failed' ? (
                               <XCircle className="h-4 w-4 text-rose-400" />
-                            ) : step.status === 'awaiting_approval' ? (
+                            ) : step.status === 'awaiting_approval' || step.status === 'login_required' ? (
                               <AlertTriangle className="h-4 w-4 text-amber-300" />
                             ) : (
                               <Clock className="h-4 w-4 text-zinc-500" />

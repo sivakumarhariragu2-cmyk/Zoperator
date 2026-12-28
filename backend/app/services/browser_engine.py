@@ -32,7 +32,9 @@ from app.core.exceptions import AppError
 from app.schemas.extraction import StructuredExtractionResult
 from app.schemas.plan import PlannedStep, TaskExecutionPlan
 from app.services.dom_intelligence import (
+    detect_auth_completed,
     detect_captcha_or_antibot,
+    detect_mandatory_login,
     extract_explicit_href_target,
     extract_structured_universal,
     extract_universal,
@@ -847,6 +849,88 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             summary["links"] = 0
         return summary
 
+    async def check_session_auth_status(
+        self,
+        session_id: str,
+        pre_login_url: str = "",
+    ) -> Dict[str, Any]:
+        return await self._run_pw(
+            self._check_session_auth_status_impl(session_id, pre_login_url=pre_login_url)
+        )
+
+    async def _check_session_auth_status_impl(
+        self,
+        session_id: str,
+        pre_login_url: str = "",
+    ) -> Dict[str, Any]:
+        handle = self.get_session(session_id)
+        if handle.page.is_closed():
+            handle.status = "terminated"
+            raise BrowserCrashError(f"Browser page for session '{session_id}' closed unexpectedly.")
+        await self._refresh_handle_metadata(handle)
+        auth_res = await detect_auth_completed(handle.page, pre_login_url=pre_login_url)
+        return {
+            "authenticated": bool(auth_res.get("authenticated")),
+            "error": auth_res.get("error"),
+            "current_url": handle.current_url,
+            "page_title": handle.page_title,
+        }
+
+    async def interact_session(
+        self,
+        session_id: str,
+        *,
+        action: str,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        text: Optional[str] = None,
+        key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Forward direct user interaction (click/type/key) to an active session without storing text."""
+        return await self._run_pw(
+            self._interact_session_impl(
+                session_id=session_id,
+                action=action,
+                x=x,
+                y=y,
+                text=text,
+                key=key,
+            )
+        )
+
+    async def _interact_session_impl(
+        self,
+        session_id: str,
+        *,
+        action: str,
+        x: Optional[float] = None,
+        y: Optional[float] = None,
+        text: Optional[str] = None,
+        key: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        handle = self.get_session(session_id)
+        if handle.page.is_closed():
+            handle.status = "terminated"
+            raise BrowserCrashError(f"Browser page for session '{session_id}' closed unexpectedly.")
+        page = handle.page
+        act = (action or "").strip().lower()
+        if act == "click" and x is not None and y is not None:
+            await page.mouse.click(float(x), float(y))
+            await page.wait_for_timeout(300)
+        elif act == "type" and text is not None:
+            await page.keyboard.type(text)
+            await page.wait_for_timeout(150)
+        elif act == "key" and key:
+            await page.keyboard.press(key)
+            await page.wait_for_timeout(350)
+        else:
+            raise BrowserActionError(f"Unsupported session interaction '{action}'.")
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=3000)
+        except PlaywrightTimeoutError:
+            pass
+        return await self._capture_screenshot_impl(session_id)
+
     async def capture_screenshot(self, session_id: str) -> Dict[str, Any]:
         return await self._run_pw(self._capture_screenshot_impl(session_id))
 
@@ -1269,6 +1353,23 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         structured_extraction: Optional[StructuredExtractionResult] = None
         recovery_notes: List[str] = []
 
+        if step.action_type in ("click", "type", "select", "extract", "verify", "assert"):
+            login_info = await detect_mandatory_login(
+                page, expected_action_target=step.target_description
+            )
+            if login_info is not None:
+                await self._refresh_handle_metadata(handle)
+                return StepExecutionResult(
+                    step_number=step.step_number,
+                    action_type=step.action_type,
+                    target_description=step.target_description,
+                    status="login_required",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    current_url=handle.current_url,
+                    page_title=handle.page_title,
+                    approval_reason=login_info["reason"],
+                )
+
         try:
             if step.action_type == "navigate":
                 url = step.target_description.strip()
@@ -1465,6 +1566,19 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                             )
                     except PlaywrightTimeoutError:
                         pass
+                    login_info = await detect_mandatory_login(page)
+                    if login_info is not None:
+                        await self._refresh_handle_metadata(handle)
+                        return StepExecutionResult(
+                            step_number=step.step_number,
+                            action_type=step.action_type,
+                            target_description=step.target_description,
+                            status="login_required",
+                            duration_ms=int((time.perf_counter() - started) * 1000),
+                            current_url=handle.current_url,
+                            page_title=handle.page_title,
+                            approval_reason=login_info["reason"],
+                        )
 
             elif step.action_type == "click":
                 if (

@@ -21,6 +21,7 @@ import type {
   GmailStatus,
   SaveTaskAsWorkflowInput,
   SystemHealth,
+  TaskAuthResumeResult,
   TaskContinueResult,
   TaskLogsResponse,
   TaskReplayResult,
@@ -303,6 +304,14 @@ export class ZOperatorApiClient {
     );
   }
 
+  public async checkTaskAuthStatus(taskId: string): Promise<TaskAuthResumeResult> {
+    return this.request<TaskAuthResumeResult>(
+      `/api/tasks/${encodeURIComponent(taskId)}/auth-status`,
+      { method: 'POST' },
+      60000
+    );
+  }
+
   public async submitTaskAnswers(
     taskId: string,
     answers: Record<string, string | string[]>
@@ -466,6 +475,26 @@ export class ZOperatorApiClient {
     return this.request<BrowserSessionScreenshot>(
       `/api/sessions/${encodeURIComponent(sessionId)}/screenshot`,
       { method: 'POST' },
+      20000
+    );
+  }
+
+  public async interactSession(
+    sessionId: string,
+    payload: {
+      action: 'click' | 'type' | 'key';
+      x?: number;
+      y?: number;
+      text?: string;
+      key?: string;
+    }
+  ): Promise<BrowserSessionScreenshot> {
+    return this.request<BrowserSessionScreenshot>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/interact`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
       20000
     );
   }

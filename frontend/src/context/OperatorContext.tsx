@@ -25,6 +25,7 @@ import type {
   NavSection,
   SaveTaskAsWorkflowInput,
   SystemHealth,
+  TaskAuthResumeResult,
   TaskContinueResult,
   TaskReplayResult,
   TaskRun,
@@ -107,6 +108,7 @@ interface OperatorContextValue {
   replayTaskStep: (taskId: string, stepNumber: number) => Promise<TaskReplayResult | null>;
   continueTask: (taskId: string, command: string) => Promise<TaskContinueResult | null>;
   approveTask: (taskId: string, approve: boolean, stepNumber?: number) => Promise<void>;
+  checkTaskAuthStatus: (taskId: string) => Promise<TaskAuthResumeResult | null>;
   submitTaskAnswers: (
     taskId: string,
     answers: Record<string, string | string[]>
@@ -136,6 +138,16 @@ interface OperatorContextValue {
   navigateSession: (sessionId: string, url: string) => Promise<BrowserSession | null>;
   refreshSession: (sessionId: string) => Promise<BrowserSession | null>;
   screenshotSession: (sessionId: string) => Promise<BrowserSessionScreenshot | null>;
+  interactSession: (
+    sessionId: string,
+    payload: {
+      action: 'click' | 'type' | 'key';
+      x?: number;
+      y?: number;
+      text?: string;
+      key?: string;
+    }
+  ) => Promise<BrowserSessionScreenshot | null>;
   refreshSessions: () => Promise<void>;
   stopSession: (sessionId: string) => Promise<void>;
   controlSession: (
@@ -771,6 +783,14 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
               `Step ${updated.pendingApprovalStep ?? ''} requires operator approval.`,
             tone: 'amber',
           });
+        } else if (updated.status === 'login_required') {
+          pushToast({
+            title: 'Login Required',
+            description:
+              updated.errorMessage ??
+              'Website authentication is required. Complete login in the browser preview to resume.',
+            tone: 'amber',
+          });
         } else if (updated.status === 'failed') {
           pushToast({
             title: 'Task Execution Failed',
@@ -1080,6 +1100,35 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       }
     },
     [pushToast, refreshData, setTaskBusy, systemHealth.status, upsertTask]
+  );
+
+  const checkTaskAuthStatus = useCallback(
+    async (taskId: string): Promise<TaskAuthResumeResult | null> => {
+      if (systemHealth.status !== 'connected') {
+        return null;
+      }
+      try {
+        const res = await apiClient.checkTaskAuthStatus(taskId);
+        upsertTask(res.task);
+        if (res.resumed) {
+          await refreshData();
+          pushToast({
+            title: 'Login Verified — Task Resumed',
+            description: res.message || 'Authentication completed and task execution resumed.',
+            tone: res.task.status === 'failed' ? 'rose' : 'emerald',
+          });
+        }
+        return res;
+      } catch (err) {
+        pushToast({
+          title: 'Auth Check Failed',
+          description: extractErrorMessage(err, 'Unable to verify authentication status'),
+          tone: 'rose',
+        });
+        return null;
+      }
+    },
+    [pushToast, refreshData, systemHealth.status, upsertTask]
   );
 
   const cancelTask = useCallback(
@@ -1520,6 +1569,32 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
     [pushToast, refreshSessions, systemHealth.status]
   );
 
+  const interactSession = useCallback(
+    async (
+      sessionId: string,
+      payload: {
+        action: 'click' | 'type' | 'key';
+        x?: number;
+        y?: number;
+        text?: string;
+        key?: string;
+      }
+    ): Promise<BrowserSessionScreenshot | null> => {
+      if (systemHealth.status !== 'connected') return null;
+      try {
+        return await apiClient.interactSession(sessionId, payload);
+      } catch (err) {
+        pushToast({
+          title: 'Browser Interaction Failed',
+          description: extractErrorMessage(err, 'Unable to interact with browser session'),
+          tone: 'rose',
+        });
+        return null;
+      }
+    },
+    [pushToast, systemHealth.status]
+  );
+
   const stopSession = useCallback(
     async (sessionId: string) => {
       const target = sessions.find((s) => s.id === sessionId);
@@ -1596,6 +1671,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       replayTaskStep,
       continueTask,
       approveTask,
+      checkTaskAuthStatus,
       submitTaskAnswers,
       cancelTask,
       deleteTask,
@@ -1613,6 +1689,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       navigateSession,
       refreshSession,
       screenshotSession,
+      interactSession,
       refreshSessions,
       stopSession,
       controlSession,
@@ -1669,6 +1746,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       replayTaskStep,
       continueTask,
       approveTask,
+      checkTaskAuthStatus,
       submitTaskAnswers,
       cancelTask,
       deleteTask,
@@ -1686,6 +1764,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
       navigateSession,
       refreshSession,
       screenshotSession,
+      interactSession,
       refreshSessions,
       stopSession,
       controlSession,

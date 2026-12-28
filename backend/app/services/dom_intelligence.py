@@ -451,6 +451,183 @@ async def detect_captcha_or_antibot(page: Page) -> Optional[str]:
         return None
 
 
+_AUTH_URL_RE = re.compile(
+    r"(?:/(?:log-?in|sign-?in|auth|oauth|sso|checkpoint|two[-_]?factor|2fa|otp|verify)\b|/ap/signin|accounts\.google\.com|login\.microsoftonline\.com)",
+    re.IGNORECASE,
+)
+
+
+async def detect_mandatory_login(
+    page: Page,
+    expected_action_target: str = "",
+) -> Optional[Dict[str, Any]]:
+    """
+    Detect whether the current page presents a mandatory authentication wall
+    (password/OTP/MFA form blocking task progress). Never treats optional header
+    'Sign in' links or public pages as mandatory login.
+    """
+    try:
+        cur_url = (page.url or "").strip()
+        if not cur_url or cur_url == "about:blank":
+            return None
+
+        info = await page.evaluate(
+            """(expectedTarget) => {
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+
+                const pwdInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(isVis);
+                const otpInputs = Array.from(
+                    document.querySelectorAll('input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[placeholder*="otp" i], input[name*="totp" i]')
+                ).filter(isVis);
+
+                let targetAccessible = false;
+                if (expectedTarget && !expectedTarget.startsWith('http')) {
+                    try {
+                        const tEl = document.querySelector(expectedTarget);
+                        if (tEl && isVis(tEl)) targetAccessible = true;
+                    } catch (e) {
+                        // non-CSS selector target
+                    }
+                }
+
+                const bodyText = ((document.body && document.body.innerText) || '').slice(0, 2500).toLowerCase();
+                const explicitPrompt = (
+                    bodyText.includes('please sign in to continue') ||
+                    bodyText.includes('sign in to continue') ||
+                    bodyText.includes('log in to continue') ||
+                    bodyText.includes('login to continue') ||
+                    bodyText.includes('you must be logged in') ||
+                    bodyText.includes('session has expired') ||
+                    bodyText.includes('session expired') ||
+                    bodyText.includes('enter the otp') ||
+                    bodyText.includes('enter verification code') ||
+                    bodyText.includes('two-factor authentication')
+                );
+
+                // Count non-auth interactive/content elements to distinguish optional header login from a login wall
+                const mainContent = document.querySelector('main, [role="main"], article, table');
+                const mainTextLen = mainContent ? ((mainContent.innerText || '').trim().length) : 0;
+                const hasSearchOrProducts = document.querySelectorAll('input[type="search"], [role="searchbox"], div[data-id], div[data-component-type="s-search-result"]').length > 0;
+
+                return {
+                    hasPassword: pwdInputs.length > 0,
+                    hasOtp: otpInputs.length > 0,
+                    explicitPrompt,
+                    targetAccessible,
+                    mainTextLen,
+                    hasSearchOrProducts,
+                    title: (document.title || '').trim(),
+                };
+            }""",
+            expected_action_target or "",
+        )
+    except PlaywrightError:
+        return None
+
+    if not isinstance(info, dict):
+        return None
+
+    has_pwd = bool(info.get("hasPassword"))
+    has_otp = bool(info.get("hasOtp"))
+    explicit_prompt = bool(info.get("explicitPrompt"))
+    target_accessible = bool(info.get("targetAccessible"))
+    has_search_or_products = bool(info.get("hasSearchOrProducts"))
+    is_auth_url = bool(_AUTH_URL_RE.search(cur_url))
+
+    # If public search/products or requested target element is already accessible, login is optional
+    if target_accessible and not is_auth_url:
+        return None
+    if has_search_or_products and not is_auth_url and not has_pwd and not has_otp:
+        return None
+
+    if (has_pwd or has_otp) and (is_auth_url or explicit_prompt or not has_search_or_products):
+        captcha_reason = await detect_captcha_or_antibot(page)
+        kind = "OTP / verification" if has_otp else "sign-in"
+        reason = f"Login Required: website requires {kind} authentication at '{cur_url}'."
+        if captcha_reason:
+            reason = f"{reason} ({captcha_reason})"
+        return {
+            "reason": reason,
+            "login_url": cur_url,
+            "has_otp": has_otp,
+            "has_captcha": bool(captcha_reason),
+        }
+
+    if explicit_prompt and is_auth_url:
+        captcha_reason = await detect_captcha_or_antibot(page)
+        return {
+            "reason": f"Login Required: website requires authentication at '{cur_url}'.",
+            "login_url": cur_url,
+            "has_otp": has_otp,
+            "has_captcha": bool(captcha_reason),
+        }
+
+    return None
+
+
+async def detect_auth_completed(
+    page: Page,
+    pre_login_url: str = "",
+) -> Dict[str, Any]:
+    """
+    Check whether user-completed authentication has succeeded on the existing browser session.
+    Returns {'authenticated': bool, 'error': Optional[str]}.
+    """
+    try:
+        still_login = await detect_mandatory_login(page)
+        captcha_reason = await detect_captcha_or_antibot(page)
+        if still_login is None and captcha_reason is None:
+            return {"authenticated": True, "error": None}
+
+        err_msg = await page.evaluate(
+            """() => {
+                const selectors = [
+                    '[role="alert"]',
+                    '.error',
+                    '.error-message',
+                    '.alert-danger',
+                    '.auth-error',
+                    '#auth-error-message-box',
+                ];
+                for (const sel of selectors) {
+                    const el = document.querySelector(sel);
+                    if (el && (el.innerText || '').trim()) {
+                        return (el.innerText || '').trim().slice(0, 240);
+                    }
+                }
+                const txt = ((document.body && document.body.innerText) || '').slice(0, 2000).toLowerCase();
+                for (const marker of [
+                    'incorrect password',
+                    'invalid password',
+                    'wrong password',
+                    'invalid otp',
+                    'incorrect otp',
+                    'invalid verification code',
+                    'authentication failed',
+                    'invalid credentials',
+                    'login failed',
+                ]) {
+                    if (txt.includes(marker)) {
+                        return 'Website reported: ' + marker;
+                    }
+                }
+                return null;
+            }"""
+        )
+        return {
+            "authenticated": False,
+            "error": err_msg or (still_login["reason"] if still_login else captcha_reason),
+        }
+    except PlaywrightError as exc:
+        return {"authenticated": False, "error": f"Unable to check browser auth state: {exc}"}
+
+
 async def resolve_adaptive_locator(
     page: Page,
     target: str,

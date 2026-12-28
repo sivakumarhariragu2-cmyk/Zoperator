@@ -187,3 +187,13 @@ class TaskLogsResponse(CamelModel):
     total: int
     has_more: bool
     logs: List[ExecutionLogItem]
+
+
+class TaskAuthResumeResponse(CamelModel):
+    """Response payload for POST /api/tasks/{task_id}/auth-status."""
+
+    authenticated: bool
+    resumed: bool
+    message: str
+    current_url: Optional[str] = None
+    task: TaskResponse

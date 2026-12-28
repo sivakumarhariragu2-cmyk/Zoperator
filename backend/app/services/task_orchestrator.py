@@ -882,6 +882,54 @@ class TaskOrchestrator:
                 db.refresh(task)
                 return task
 
+            if step_result.status == "login_required":
+                elapsed = int((time.perf_counter() - started_perf) * 1000)
+                has_next_step = any(
+                    s.step_number > planned_step.step_number for s in plan.ordered_steps
+                )
+                resume_step = (
+                    planned_step.step_number + 1
+                    if planned_step.action_type == "navigate" and has_next_step
+                    else planned_step.step_number
+                )
+                if db_step is not None:
+                    db_step.status = (
+                        "completed"
+                        if planned_step.action_type == "navigate" and has_next_step
+                        else "login_required"
+                    )
+                    db_step.note = step_result.approval_reason
+                task.status = "login_required"
+                task.pending_approval_step = resume_step
+                task.duration_ms = (task.duration_ms or 0) + elapsed
+                base_structured = (
+                    merged_structured.model_dump(mode="json")
+                    if merged_structured is not None
+                    else dict(task.structured_results_json or {})
+                )
+                base_structured["login_context"] = {
+                    "login_url": step_result.current_url,
+                    "resume_step": resume_step,
+                    "reason": step_result.approval_reason,
+                }
+                task.structured_results_json = base_structured
+                if merged_structured is not None:
+                    task.extracted_data_json = merged_structured.records
+                else:
+                    task.extracted_data_json = extracted_items
+                task.error_message = step_result.approval_reason
+                self._add_log(
+                    db,
+                    task.id,
+                    "INFO",
+                    "auth_gate",
+                    step_result.approval_reason or "Login Required: waiting for user authentication.",
+                    {"step_number": planned_step.step_number, "resume_step": resume_step, "url": step_result.current_url},
+                )
+                db.commit()
+                db.refresh(task)
+                return task
+
             if step_result.status == "awaiting_approval":
                 elapsed = int((time.perf_counter() - started_perf) * 1000)
                 if db_step is not None:
@@ -1871,6 +1919,95 @@ class TaskOrchestrator:
         db.commit()
         db.refresh(task)
         return task
+
+    async def check_and_resume_after_login(
+        self,
+        db: Session,
+        task: Task,
+    ) -> Dict[str, Any]:
+        """
+        Check whether user-completed authentication has succeeded on the existing
+        paused browser session and automatically resume execution from the exact
+        saved step without restarting or opening a new browser session.
+        """
+        if task.status != "login_required":
+            return {
+                "authenticated": task.status == "completed",
+                "resumed": False,
+                "message": f"Task is currently in '{task.status}' state.",
+                "current_url": task.target_url,
+                "task": task,
+            }
+
+        if not task.session_id:
+            return {
+                "authenticated": False,
+                "resumed": False,
+                "message": "Browser session for login is no longer active.",
+                "current_url": task.target_url,
+                "task": task,
+            }
+
+        sr = dict(task.structured_results_json or {})
+        login_ctx = sr.get("login_context") if isinstance(sr.get("login_context"), dict) else {}
+        pre_login_url = str(login_ctx.get("login_url") or "")
+        resume_step = int(task.pending_approval_step or login_ctx.get("resume_step") or 1)
+
+        try:
+            auth_res = await self.browser_engine.check_session_auth_status(
+                task.session_id,
+                pre_login_url=pre_login_url,
+            )
+        except BrowserEngineError as exc:
+            task.error_message = exc.message
+            db.commit()
+            db.refresh(task)
+            return {
+                "authenticated": False,
+                "resumed": False,
+                "message": exc.message,
+                "current_url": None,
+                "task": task,
+            }
+
+        if not auth_res.get("authenticated"):
+            err_msg = str(
+                auth_res.get("error")
+                or "Waiting for user to finish signing in on the browser session."
+            )
+            task.error_message = err_msg
+            db.commit()
+            db.refresh(task)
+            return {
+                "authenticated": False,
+                "resumed": False,
+                "message": err_msg,
+                "current_url": auth_res.get("current_url"),
+                "task": task,
+            }
+
+        if "login_context" in sr:
+            sr.pop("login_context", None)
+            task.structured_results_json = sr or None
+        task.error_message = None
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "auth_gate",
+            f"Authentication verified; resuming task from step {resume_step} on existing session '{task.session_id}'.",
+            {"resume_step": resume_step, "url": auth_res.get("current_url")},
+        )
+        db.commit()
+
+        resumed_task = await self.run_task(db, task, start_from_step=resume_step)
+        return {
+            "authenticated": True,
+            "resumed": True,
+            "message": f"Authentication succeeded; resumed from step {resume_step}.",
+            "current_url": auth_res.get("current_url"),
+            "task": resumed_task,
+        }
 
     async def approve_and_resume(
         self,
