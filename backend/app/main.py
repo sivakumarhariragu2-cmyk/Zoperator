@@ -30,6 +30,7 @@ async def lifespan(_app: FastAPI):
     )
     logger.debug("Backend sys.path: %s", sys.path)
     run_startup_migrations()
+    get_browser_engine().log_startup_browser_status()
     yield
     await get_browser_engine().close_all()
     get_excel_engine().shutdown()

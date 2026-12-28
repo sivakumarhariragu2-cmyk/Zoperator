@@ -320,6 +320,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         env_pw_path = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
         if env_pw_path and env_pw_path != "0":
             cache_roots.append(Path(env_pw_path))
+        cache_roots.append(Path("/ms-playwright"))
         try:
             import playwright as _pw_pkg
 
@@ -367,11 +368,39 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
             or shutil.which("google-chrome")
         )
 
+    @staticmethod
+    def _ensure_linux_browsers_path() -> None:
+        """Align runtime PLAYWRIGHT_BROWSERS_PATH with Docker /ms-playwright when present."""
+        if sys.platform != "win32" and Path("/ms-playwright").is_dir():
+            cur = (os.environ.get("PLAYWRIGHT_BROWSERS_PATH") or "").strip()
+            if cur in ("", "0"):
+                os.environ["PLAYWRIGHT_BROWSERS_PATH"] = "/ms-playwright"
+
+    def log_startup_browser_status(self) -> Optional[str]:
+        """Verify Chromium binary availability at startup without dynamic installation."""
+        self._ensure_linux_browsers_path()
+        if sys.platform != "win32":
+            exe = self._find_linux_chromium_executable(None, self.headless)
+            if exe:
+                logger.info(
+                    "Startup browser check: Chromium found at '%s' (PLAYWRIGHT_BROWSERS_PATH='%s')",
+                    exe,
+                    os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+                )
+            else:
+                logger.warning(
+                    "Startup browser check: Chromium executable not found (PLAYWRIGHT_BROWSERS_PATH='%s')",
+                    os.environ.get("PLAYWRIGHT_BROWSERS_PATH", ""),
+                )
+            return exe
+        return None
+
     async def start(self) -> None:
         """Start Playwright and launch Chromium (bundled, or system Chrome/Edge fallback)."""
         await self._run_pw(self._start_impl())
 
     async def _start_impl(self) -> None:
+        self._ensure_linux_browsers_path()
         if self._browser is not None and self._browser.is_connected():
             return
         try:
@@ -518,6 +547,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
     async def _detect_browser_engines_impl(self) -> List[Dict[str, Any]]:
         import shutil
 
+        self._ensure_linux_browsers_path()
         if self._playwright is None:
             self._playwright = await async_playwright().start()
 
@@ -581,6 +611,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
         if existing is not None and existing.is_connected():
             return existing
 
+        self._ensure_linux_browsers_path()
         if self._playwright is None:
             self._playwright = await async_playwright().start()
 
