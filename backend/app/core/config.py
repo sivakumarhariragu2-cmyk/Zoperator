@@ -51,6 +51,7 @@ class Settings(BaseSettings):
         "http://127.0.0.1:5173",
         "https://zoperator.vercel.app",
         "https://zoperator-an7re09wt-hariharans-projects-e1441220.vercel.app",
+        "https://zoperator-6h19i5ob9-hariharans-projects-e1441220.vercel.app",
     ]
 
     # AI Provider Configuration (loaded from environment/.env; no hardcoded secrets)

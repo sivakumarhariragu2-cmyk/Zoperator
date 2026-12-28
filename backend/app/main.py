@@ -46,7 +46,16 @@ def create_app() -> FastAPI:
         lifespan=lifespan,
     )
 
-    allowed_origins = [o for o in settings.cors_origins if o != "*"]
+    required_prod_origins = [
+        "https://zoperator.vercel.app",
+        "https://zoperator-an7re09wt-hariharans-projects-e1441220.vercel.app",
+        "https://zoperator-6h19i5ob9-hariharans-projects-e1441220.vercel.app",
+    ]
+    allowed_origins = list(
+        dict.fromkeys(
+            [o for o in [*settings.cors_origins, *required_prod_origins] if o and o != "*"]
+        )
+    )
     app.add_middleware(
         CORSMiddleware,
         allow_origins=allowed_origins,
