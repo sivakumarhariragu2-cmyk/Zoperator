@@ -512,7 +512,8 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
 
       setSystemHealth(health);
       if (health.status === 'connected') {
-        await Promise.all([refreshData(), refreshAuthSession()]);
+        await refreshData();
+        await refreshAuthSession();
       } else {
         // Only show preview session placeholder when offline and no real sessions exist
         setSessions((prev) => (prev.some((s) => !s.isPreview) ? prev : [UI_PREVIEW_SESSION]));

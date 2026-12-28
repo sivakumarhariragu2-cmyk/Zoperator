@@ -23,18 +23,25 @@ def build_engine(database_url: str, echo: bool = False) -> Engine:
             logger.warning("Could not ensure SQLite parent directory exists: %s", exc)
 
     connect_args: dict = {"check_same_thread": False} if is_sqlite else {}
-    if (
-        not is_sqlite
-        and database_url.startswith("postgresql+psycopg")
-        and ("supabase.com" in database_url or ":6543" in database_url)
-    ):
-        # PgBouncer transaction pooling compatibility for psycopg3
-        connect_args["prepare_threshold"] = None
+    if not is_sqlite and database_url.startswith("postgresql+psycopg"):
+        connect_args["connect_timeout"] = 10
+        if "supabase.com" in database_url or ":6543" in database_url:
+            # PgBouncer transaction pooling compatibility for psycopg3
+            connect_args["prepare_threshold"] = None
+
+    engine_kwargs: dict = {
+        "echo": echo,
+        "pool_pre_ping": is_sqlite,
+        "connect_args": connect_args,
+    }
+    if not is_sqlite:
+        engine_kwargs["pool_recycle"] = 300
+        engine_kwargs["pool_size"] = 5
+        engine_kwargs["max_overflow"] = 5
+
     engine_instance = create_engine(
         database_url,
-        echo=echo,
-        pool_pre_ping=True,
-        connect_args=connect_args,
+        **engine_kwargs,
     )
 
     if is_sqlite:
