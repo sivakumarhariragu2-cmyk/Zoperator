@@ -1,8 +1,9 @@
 from collections.abc import Generator
 import logging
+from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import Engine, make_url
 from sqlalchemy.orm import Session, sessionmaker
 
 from app.core.config import get_settings
@@ -13,6 +14,14 @@ logger = logging.getLogger("zoperator.db")
 def build_engine(database_url: str, echo: bool = False) -> Engine:
     """Create a SQLAlchemy engine configured for SQLite or PostgreSQL."""
     is_sqlite = database_url.startswith("sqlite")
+    if is_sqlite:
+        try:
+            parsed_url = make_url(database_url)
+            if parsed_url.database and parsed_url.database != ":memory:":
+                Path(parsed_url.database).parent.mkdir(parents=True, exist_ok=True)
+        except Exception as exc:
+            logger.warning("Could not ensure SQLite parent directory exists: %s", exc)
+
     connect_args = {"check_same_thread": False} if is_sqlite else {}
     engine_instance = create_engine(
         database_url,
@@ -26,6 +35,7 @@ def build_engine(database_url: str, echo: bool = False) -> Engine:
         def _set_sqlite_pragma(dbapi_connection, _connection_record) -> None:
             cursor = dbapi_connection.cursor()
             cursor.execute("PRAGMA foreign_keys=ON")
+            cursor.execute("PRAGMA busy_timeout=5000")
             cursor.close()
 
     return engine_instance
