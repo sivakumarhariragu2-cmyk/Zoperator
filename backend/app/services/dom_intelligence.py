@@ -467,6 +467,8 @@ async def detect_mandatory_login(
     'Sign in' links or public pages as mandatory login.
     """
     try:
+        if not hasattr(page, "evaluate"):
+            return None
         cur_url = (page.url or "").strip()
         if not cur_url or cur_url == "about:blank":
             return None

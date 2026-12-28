@@ -65,8 +65,31 @@ def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
         yield db
+    except Exception:
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         db.close()
+
+
+def release_db_session(db: Session) -> None:
+    """
+    Commit-safe release of an active SQLAlchemy session before long-running
+    async browser or LLM operations so its connection returns to QueuePool
+    immediately instead of idling in a transaction.
+    """
+    try:
+        if db.in_transaction():
+            db.rollback()
+    except Exception:
+        pass
+    try:
+        db.close()
+    except Exception:
+        pass
 
 
 def check_database_connection(db: Session) -> bool:

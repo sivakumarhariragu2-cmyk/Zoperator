@@ -106,7 +106,13 @@ def _make_fake_orchestrator(site_payloads: Dict[str, Any]):
             self._counter = 0
             self.closed: List[str] = []
 
-        async def create_session(self, headless: bool = True, label: str = ""):
+        async def create_session(
+            self,
+            headless: bool = True,
+            label: str = "",
+            engine: str = "chromium",
+            block_heavy_resources: bool = False,
+        ):
             self._counter += 1
             sid = f"sess-{self._counter}"
             self._sessions[sid] = ""
@@ -302,7 +308,13 @@ def test_cross_website_rejects_excel_actions_and_handles_pending_or_failed_navig
             self._counter = 0
             self._mode = mode
 
-        async def create_session(self, headless: bool = True, label: str = ""):
+        async def create_session(
+            self,
+            headless: bool = True,
+            label: str = "",
+            engine: str = "chromium",
+            block_heavy_resources: bool = False,
+        ):
             self._counter += 1
             sid = f"sess-track-{self._counter}"
             self._sessions[sid] = ""
@@ -1647,7 +1659,13 @@ def test_cross_website_dedicated_engine_does_not_hang_in_planning_on_slow_ai_pla
             self._sessions: Dict[str, str] = {}
             self._counter = 0
 
-        async def create_session(self, headless: bool = True, label: str = ""):
+        async def create_session(
+            self,
+            headless: bool = True,
+            label: str = "",
+            engine: str = "chromium",
+            block_heavy_resources: bool = False,
+        ):
             self._counter += 1
             sid = f"sess-ded-{self._counter}"
             self._sessions[sid] = ""
@@ -1757,7 +1775,13 @@ def test_cross_website_extracts_clean_subject_from_multipara_prompt_and_preserve
             self._sessions: Dict[str, str] = {}
             self._counter = 0
 
-        async def create_session(self, headless: bool = True, label: str = ""):
+        async def create_session(
+            self,
+            headless: bool = True,
+            label: str = "",
+            engine: str = "chromium",
+            block_heavy_resources: bool = False,
+        ):
             self._counter += 1
             sid = f"sess-rec-{self._counter}"
             self._sessions[sid] = ""
@@ -2033,7 +2057,13 @@ def test_cross_website_orchestrator_handles_browser_action_error_without_name_er
     from app.services.task_orchestrator import TaskOrchestrator
 
     class _FakeMultiSiteBrowser:
-        async def create_session(self, headless: bool = True, label: str = ""):
+        async def create_session(
+            self,
+            headless: bool = True,
+            label: str = "",
+            engine: str = "chromium",
+            block_heavy_resources: bool = False,
+        ):
             return SimpleNamespace(id=f"sess-{label}", status="active")
 
         async def close_session(self, session_id: str) -> None:
