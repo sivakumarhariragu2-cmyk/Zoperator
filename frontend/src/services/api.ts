@@ -216,12 +216,16 @@ export class ZOperatorApiClient {
         method: 'POST',
         body: JSON.stringify(payload),
       },
-      120000
+      180000
     );
   }
 
   public async listCrossWebsiteTasks(): Promise<CrossWebsiteCompareResponse[]> {
-    return this.request<CrossWebsiteCompareResponse[]>('/api/cross-website/tasks');
+    return this.request<CrossWebsiteCompareResponse[]>(
+      '/api/cross-website/tasks',
+      { method: 'GET' },
+      20000
+    );
   }
 
   public async createTask(payload: CreateTaskPayload): Promise<TaskRun> {

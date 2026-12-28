@@ -1832,7 +1832,7 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     await page.locator("input[name='q'], input[title*='Search' i]").first.wait_for(
                         state="visible", timeout=3000
                     )
-                except PlaywrightTimeoutError:
+                except Exception:
                     pass
 
             search_selectors: List[str] = []
@@ -1972,19 +1972,25 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     candidate_search_urls.append(base_search)
                 candidate_search_urls.append(f"{base_search}&page=2")
 
+                page1_loaded = False
                 for search_url_try in candidate_search_urls:
-                    await self._execute_step_impl(
-                        session_id=session_id,
-                        step=PlannedStep(
-                            step_number=2,
-                            action_type="navigate",
-                            target_description=search_url_try,
-                            expected_outcome=f"Search {site_label} for {search_query}",
-                            verification_criteria="Search results loaded",
-                        ),
-                        approved=True,
-                        wait_until="commit",
-                    )
+                    try:
+                        await self._execute_step_impl(
+                            session_id=session_id,
+                            step=PlannedStep(
+                                step_number=2,
+                                action_type="navigate",
+                                target_description=search_url_try,
+                                expected_outcome=f"Search {site_label} for {search_query}",
+                                verification_criteria="Search results loaded",
+                            ),
+                            approved=True,
+                            wait_until="commit",
+                        )
+                    except BrowserActionError:
+                        if page1_loaded and "&page=2" in search_url_try:
+                            break
+                        raise
                     page = handle.page
                     if "amazon." in site_label:
                         try:
@@ -1994,6 +2000,34 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                         except PlaywrightTimeoutError:
                             pass
                     await asyncio.sleep(1.5)
+                    try:
+                        s_body = (
+                            await asyncio.wait_for(
+                                page.evaluate(
+                                    "() => ((document.title || '') + ' ' + (document.body ? document.body.innerText.slice(0, 600) : '')).toLowerCase()"
+                                ),
+                                timeout=4.0,
+                            )
+                            or ""
+                        )
+                        if any(
+                            marker in s_body
+                            for marker in (
+                                "captcha",
+                                "verify you are human",
+                                "robot check",
+                                "automated access",
+                                "click the button below to continue shopping",
+                            )
+                        ):
+                            raise BrowserActionError(
+                                f"CAPTCHA / anti-bot challenge detected on {site_label}."
+                            )
+                    except BrowserActionError:
+                        raise
+                    except Exception:
+                        pass
+                    page1_loaded = True
                     raw_links = await _collect_candidate_links()
                     best_url = _pick_best_product_url(raw_links)
                     if best_url:
