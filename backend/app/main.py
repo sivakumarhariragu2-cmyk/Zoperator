@@ -9,6 +9,7 @@ from app.api.router import api_router
 from app.core.config import get_settings
 from app.core.exceptions import register_exception_handlers
 from app.core.logging import configure_logging
+from app.db.migrations import run_startup_migrations
 from app.services.browser_engine import get_browser_engine
 from app.services.excel_engine import get_excel_engine
 
@@ -28,6 +29,7 @@ async def lifespan(_app: FastAPI):
         sys.executable,
     )
     logger.debug("Backend sys.path: %s", sys.path)
+    run_startup_migrations()
     yield
     await get_browser_engine().close_all()
     get_excel_engine().shutdown()

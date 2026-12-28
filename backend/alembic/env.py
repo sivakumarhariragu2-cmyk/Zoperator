@@ -10,7 +10,7 @@ import app.models  # noqa: F401 - register all SQLAlchemy models on Base.metadat
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 settings = get_settings()
 config.set_main_option("sqlalchemy.url", settings.database_url)
@@ -35,6 +35,18 @@ def run_migrations_offline() -> None:
 
 def run_migrations_online() -> None:
     """Run migrations in 'online' mode."""
+    provided_connection = config.attributes.get("connection")
+    if provided_connection is not None:
+        url = str(provided_connection.engine.url)
+        context.configure(
+            connection=provided_connection,
+            target_metadata=target_metadata,
+            render_as_batch=bool(url and url.startswith("sqlite")),
+        )
+        with context.begin_transaction():
+            context.run_migrations()
+        return
+
     url = config.get_main_option("sqlalchemy.url")
     connectable = engine_from_config(
         config.get_section(config.config_ini_section, {}),
