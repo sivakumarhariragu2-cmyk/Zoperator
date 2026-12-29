@@ -14,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
+import { prepareVoiceUploadBlob } from './audioUtils';
 import type {
   TaskRun,
   VoiceLanguageOption,
@@ -166,7 +167,8 @@ export const ZVoicePanel: React.FC<ZVoicePanelProps> = ({
     setStage('transcribing');
     setErrorMsg(null);
     try {
-      const result = await apiClient.transcribeVoice(blob, language);
+      const prepared = await prepareVoiceUploadBlob(blob);
+      const result = await apiClient.transcribeVoice(prepared.blob, language);
       setTranscript(result.transcript);
       setLastMeta({
         provider: result.provider,

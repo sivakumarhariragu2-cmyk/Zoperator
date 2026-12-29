@@ -828,6 +828,39 @@ class FasterWhisperProvider(BaseSpeechProvider):
         )
 
 
+def _inspect_audio_container(
+    audio_bytes: bytes, content_type: str, filename: str
+) -> Tuple[str, str, Optional[str]]:
+    """Inspect magic bytes to align MIME/extension and catch truncated WebM recordings."""
+    clean_mime = normalize_audio_mime_type(content_type, filename)
+    stem = os.path.splitext(filename or "recording.webm")[0] or "recording"
+    ext = os.path.splitext(filename or "")[1].strip().lower() or ".webm"
+
+    if len(audio_bytes) >= 12 and audio_bytes[:4] == b"RIFF" and audio_bytes[8:12] == b"WAVE":
+        return "audio/wav", f"{stem}.wav", None
+    if audio_bytes.startswith(b"\x1a\x45\xdf\xa3"):
+        # WebM/Matroska container must contain at least one Cluster (0x1F43B675) to hold audio frames
+        if b"\x1f\x43\xb6\x75" not in audio_bytes:
+            return (
+                "audio/webm",
+                f"{stem}.webm",
+                "Audio recording is incomplete or truncated. Please record again.",
+            )
+        return "audio/webm", f"{stem}.webm", None
+    if audio_bytes.startswith(b"OggS"):
+        return "audio/ogg", f"{stem}.ogg", None
+    if audio_bytes.startswith(b"fLaC"):
+        return "audio/flac", f"{stem}.flac", None
+    if audio_bytes.startswith(b"ID3") or (
+        len(audio_bytes) >= 2 and audio_bytes[0] == 0xFF and (audio_bytes[1] & 0xE0) == 0xE0
+    ):
+        return "audio/mp3", f"{stem}.mp3", None
+    if len(audio_bytes) >= 12 and audio_bytes[4:8] == b"ftyp":
+        return "audio/m4a", f"{stem}.m4a", None
+
+    return clean_mime, f"{stem}{ext}", None
+
+
 def _check_wav_silence(audio_bytes: bytes) -> Optional[str]:
     """Detect zero-duration or completely silent PCM WAV recordings before calling APIs."""
     if len(audio_bytes) < 44 or audio_bytes[:4] != b"RIFF":
@@ -946,7 +979,16 @@ class VoiceService:
                 retryable=False,
             )
 
-        normalized_mime = normalize_audio_mime_type(content_type, filename)
+        normalized_mime, resolved_filename, container_issue = _inspect_audio_container(
+            audio_bytes, content_type, filename
+        )
+        if container_issue:
+            raise VoiceTranscriptionError(
+                container_issue,
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                retryable=False,
+            )
+
         warnings: List[str] = []
         last_error: Optional[VoiceTranscriptionError] = None
         for idx, name in enumerate(available_names):
@@ -954,7 +996,7 @@ class VoiceService:
             try:
                 result = await provider.transcribe(
                     audio_bytes=audio_bytes,
-                    filename=filename or "recording.webm",
+                    filename=resolved_filename,
                     content_type=normalized_mime,
                     language_code=language_code or "ta-en",
                 )

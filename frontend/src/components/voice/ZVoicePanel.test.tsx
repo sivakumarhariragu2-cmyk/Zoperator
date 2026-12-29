@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiClient } from '../../services/api';
 import type { TaskRun } from '../../types/zoperator';
 import { ZVoicePanel } from './ZVoicePanel';
+import { encodePcmWav, prepareVoiceUploadBlob } from './audioUtils';
 
 afterEach(() => {
   cleanup();
@@ -205,5 +206,23 @@ describe('ZVoicePanel', () => {
     expect(screen.getByText('VOICE ON')).toBeInTheDocument();
     expect(transcriptInput.value).toBe('Existing edited instruction');
     expect(screen.getByRole('button', { name: /re-record/i })).toBeInTheDocument();
+  });
+
+  it('encodes valid 16kHz mono PCM WAV blobs and preserves fallback when AudioContext is unavailable', async () => {
+    const samples = new Float32Array([0, 0.5, -0.5, 0.25]);
+    const wavBlob = encodePcmWav(samples, 16000);
+    expect(wavBlob.type).toBe('audio/wav');
+    expect(wavBlob.size).toBe(44 + samples.length * 2);
+
+    const bytes = new Uint8Array(await wavBlob.arrayBuffer());
+    const riff = String.fromCharCode(...bytes.slice(0, 4));
+    const wave = String.fromCharCode(...bytes.slice(8, 12));
+    expect(riff).toBe('RIFF');
+    expect(wave).toBe('WAVE');
+
+    const rawWebm = new Blob([new Uint8Array(512)], { type: 'audio/webm;codecs=opus' });
+    const prepared = await prepareVoiceUploadBlob(rawWebm);
+    expect(prepared.blob).toBe(rawWebm);
+    expect(prepared.converted).toBe(false);
   });
 });

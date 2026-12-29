@@ -297,3 +297,81 @@ def test_gemini_speech_provider_transcribes_verbatim_preserving_tanglish() -> No
     assert audio_part.inline_data.mime_type == "audio/webm"
     assert "verbatim" in prompt.lower()
     assert "without translating" in prompt.lower()
+
+
+def test_voice_service_rejects_truncated_webm_before_calling_groq() -> None:
+    called = False
+
+    def groq_handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal called
+        called = True
+        return httpx.Response(200, json={"text": "should not run"})
+
+    settings = Settings(groq_api_key="test-groq", voice_provider="groq")
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)) as gc:
+            groq = GroqWhisperProvider(settings=settings, http_client=gc)
+            service = VoiceService(settings=settings, providers={"groq": groq})
+            truncated_webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 180
+            with pytest.raises(VoiceTranscriptionError) as exc_info:
+                await service.transcribe_audio(
+                    audio_bytes=truncated_webm,
+                    filename="zvoice_recording.webm",
+                    content_type="audio/webm;codecs=opus",
+                    language_code="ta-en",
+                )
+            assert exc_info.value.status_code == 422
+            assert "incomplete" in exc_info.value.message.lower()
+
+    asyncio.run(_run())
+    assert called is False
+
+
+def test_voice_service_aligns_wav_container_extension_and_falls_back_to_sarvam() -> None:
+    seen_groq_raw: list[str] = []
+
+    def groq_handler(request: httpx.Request) -> httpx.Response:
+        seen_groq_raw.append(request.content.decode("utf-8", errors="ignore"))
+        return httpx.Response(
+            400,
+            json={"error": {"message": "could not process file - is it a valid media file?"}},
+        )
+
+    def sarvam_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={"transcript": "Open Amazon and search shoes", "language_code": "en-IN"},
+        )
+
+    settings = Settings(
+        groq_api_key="test-groq",
+        sarvam_api_key="test-sarvam",
+        voice_provider="groq",
+    )
+
+    async def _run() -> None:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)) as gc,
+            httpx.AsyncClient(transport=httpx.MockTransport(sarvam_handler)) as sc,
+        ):
+            service = VoiceService(
+                settings=settings,
+                providers={
+                    "groq": GroqWhisperProvider(settings=settings, http_client=gc),
+                    "sarvam": SarvamSaarasProvider(settings=settings, http_client=sc),
+                },
+            )
+            res = await service.transcribe_audio(
+                audio_bytes=_make_tone_wav(),
+                filename="zvoice_recording.webm",
+                content_type="audio/webm;codecs=opus",
+                language_code="en-IN",
+            )
+            assert res.provider == "sarvam"
+            assert "Open Amazon" in res.transcript
+            assert len(res.warnings) == 1
+
+    asyncio.run(_run())
+    assert 'filename="zvoice_recording.wav"' in seen_groq_raw[0]
+    assert "Content-Type: audio/wav\r\n" in seen_groq_raw[0]
