@@ -50,3 +50,8 @@ backend/tests/*_report.json
 
 # Experimental / PoC code
 experimental/
+
+# Electron build / packaging outputs
+dist-electron/
+electron/dist/
+release/

@@ -105,7 +105,7 @@ class Settings(BaseSettings):
     voice_provider: str = "auto"
     sarvam_stt_base_url: str = "https://api.sarvam.ai/speech-to-text"
     sarvam_stt_model: str = "saaras:v4"
-    gemini_stt_model: str = "gemini-2.5-flash"
+    gemini_stt_model: str = "gemini-3.5-flash-lite"
     groq_stt_model: str = "whisper-large-v3-turbo"
     faster_whisper_model: str = "small"
     voice_timeout_seconds: float = 30.0

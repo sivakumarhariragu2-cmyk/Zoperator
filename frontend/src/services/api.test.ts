@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ApiError, ZOperatorApiClient } from './api';
+import { ApiError, ZOperatorApiClient, resolveDefaultEndpoints } from './api';
 
 describe('ZOperatorApiClient HTTP 204 & empty-body handling', () => {
   afterEach(() => {
@@ -160,6 +160,35 @@ describe('ZOperatorApiClient HTTP 204 & empty-body handling', () => {
       name: 'ApiError',
       status: 408,
       message: 'Request timed out after 120s',
+    });
+  });
+
+  it('prefers Electron desktop bridge endpoints when window.zoperatorDesktop is present', () => {
+    vi.stubGlobal('window', {
+      zoperatorDesktop: {
+        isDesktop: true,
+        apiBaseUrl: 'https://zoperator-backend.onrender.com/',
+        wsBaseUrl: 'wss://zoperator-backend.onrender.com/',
+      },
+    });
+
+    expect(resolveDefaultEndpoints()).toEqual({
+      apiBaseUrl: 'https://zoperator-backend.onrender.com',
+      wsBaseUrl: 'wss://zoperator-backend.onrender.com',
+    });
+  });
+
+  it('derives wss:// endpoint when desktop bridge omits wsBaseUrl', () => {
+    vi.stubGlobal('window', {
+      zoperatorDesktop: {
+        isDesktop: true,
+        apiBaseUrl: 'https://zoperator-backend.onrender.com',
+      },
+    });
+
+    expect(resolveDefaultEndpoints()).toEqual({
+      apiBaseUrl: 'https://zoperator-backend.onrender.com',
+      wsBaseUrl: 'wss://zoperator-backend.onrender.com',
     });
   });
 });

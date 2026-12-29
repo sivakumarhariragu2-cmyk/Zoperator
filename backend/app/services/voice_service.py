@@ -351,8 +351,10 @@ class SarvamSaarasProvider(BaseSpeechProvider):
                 retryable=True,
             )
         if resp.status_code >= 400:
+            provider_detail = _extract_provider_error_message(resp)
+            suffix = f" — {provider_detail}" if provider_detail else "."
             raise VoiceTranscriptionError(
-                f"Sarvam AI speech recognition failed with HTTP {resp.status_code}.",
+                f"Sarvam AI speech recognition failed with HTTP {resp.status_code}{suffix}",
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 provider=self.provider_name,
                 retryable=resp.status_code >= 500,
@@ -558,7 +560,7 @@ class GeminiSpeechProvider(BaseSpeechProvider):
 
     provider_name = "gemini"
     display_name = "Google Gemini STT"
-    description = "Multimodal speech-to-text via Gemini 2.5 Flash; preserves Tamil, English, and Tanglish verbatim."
+    description = "Multimodal speech-to-text via Gemini 3.5 Flash Lite; preserves Tamil, English, and Tanglish verbatim."
 
     def __init__(
         self,
@@ -990,6 +992,7 @@ class VoiceService:
             )
 
         warnings: List[str] = []
+        provider_errors: List[str] = []
         last_error: Optional[VoiceTranscriptionError] = None
         for idx, name in enumerate(available_names):
             provider = self._providers[name]
@@ -1012,6 +1015,7 @@ class VoiceService:
                 return result
             except VoiceTranscriptionError as exc:
                 last_error = exc
+                provider_errors.append(f"{provider.display_name}: {exc.message}")
                 logger.warning(
                     "voice.transcribe.failed provider=%s status=%s retryable=%s",
                     name,
@@ -1023,6 +1027,13 @@ class VoiceService:
                 if idx < len(available_names) - 1:
                     warnings.append(f"{provider.display_name} failed ({exc.message}); fell back to next provider.")
                     continue
+                if len(provider_errors) > 1:
+                    raise VoiceTranscriptionError(
+                        " | ".join(provider_errors),
+                        status_code=exc.status_code,
+                        provider=available_names[0],
+                        retryable=exc.retryable,
+                    ) from exc
                 raise
 
         if last_error is not None:

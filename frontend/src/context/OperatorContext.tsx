@@ -12,7 +12,7 @@ import {
   buildPreviewVerifications,
   UI_PREVIEW_SESSION,
 } from '../data/previewData';
-import { ApiError, apiClient } from '../services/api';
+import { ApiError, apiClient, resolveDefaultEndpoints } from '../services/api';
 import type {
   AppSettings,
   AuthUser,
@@ -41,14 +41,8 @@ import type {
 
 const SETTINGS_STORAGE_KEY = 'zoperator.settings.v1';
 
-const ENV_API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8001'
-).replace(/\/+$/, '');
-
-const ENV_WS_BASE_URL = (
-  import.meta.env.VITE_WS_BASE_URL ||
-  ENV_API_BASE_URL.replace(/^http/i, 'ws')
-).replace(/\/+$/, '');
+const { apiBaseUrl: ENV_API_BASE_URL, wsBaseUrl: ENV_WS_BASE_URL } =
+  resolveDefaultEndpoints();
 
 const DEFAULT_SETTINGS: AppSettings = {
   apiBaseUrl: ENV_API_BASE_URL,
@@ -60,25 +54,48 @@ const DEFAULT_SETTINGS: AppSettings = {
   allowPreviewSimulation: true,
 };
 
+function isLocalhostEndpoint(url?: string): boolean {
+  return (
+    !url ||
+    url === 'http://localhost:8000' ||
+    url === 'http://127.0.0.1:8000' ||
+    url === 'http://127.0.0.1:8001'
+  );
+}
+
 function loadSettings(): AppSettings {
+  const defaults = resolveDefaultEndpoints();
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
-    if (!raw) return DEFAULT_SETTINGS;
+    if (!raw) {
+      return {
+        ...DEFAULT_SETTINGS,
+        apiBaseUrl: defaults.apiBaseUrl,
+        wsBaseUrl: defaults.wsBaseUrl,
+      };
+    }
     const parsed = JSON.parse(raw) as Partial<AppSettings>;
-    const merged = { ...DEFAULT_SETTINGS, ...parsed };
+    const merged = {
+      ...DEFAULT_SETTINGS,
+      apiBaseUrl: defaults.apiBaseUrl,
+      wsBaseUrl: defaults.wsBaseUrl,
+      ...parsed,
+    };
+    // Upgrade stale localhost defaults when running in Electron or with VITE_API_BASE_URL
     if (
-      import.meta.env.VITE_API_BASE_URL &&
-      (!parsed.apiBaseUrl ||
-        parsed.apiBaseUrl === 'http://localhost:8000' ||
-        parsed.apiBaseUrl === 'http://127.0.0.1:8000' ||
-        parsed.apiBaseUrl === 'http://127.0.0.1:8001')
+      !isLocalhostEndpoint(defaults.apiBaseUrl) &&
+      isLocalhostEndpoint(parsed.apiBaseUrl)
     ) {
-      merged.apiBaseUrl = ENV_API_BASE_URL;
-      merged.wsBaseUrl = ENV_WS_BASE_URL;
+      merged.apiBaseUrl = defaults.apiBaseUrl;
+      merged.wsBaseUrl = defaults.wsBaseUrl;
     }
     return merged;
   } catch {
-    return DEFAULT_SETTINGS;
+    return {
+      ...DEFAULT_SETTINGS,
+      apiBaseUrl: defaults.apiBaseUrl,
+      wsBaseUrl: defaults.wsBaseUrl,
+    };
   }
 }
 

@@ -225,4 +225,17 @@ describe('ZVoicePanel', () => {
     expect(prepared.blob).toBe(rawWebm);
     expect(prepared.converted).toBe(false);
   });
+
+  it('rejects undecodable WebM blobs when AudioContext is available instead of silently uploading', async () => {
+    class BrokenAudioContext {
+      decodeAudioData = vi.fn().mockRejectedValue(new Error('EncodingError'));
+      close = vi.fn().mockResolvedValue(undefined);
+    }
+    vi.stubGlobal('AudioContext', BrokenAudioContext);
+
+    const rawWebm = new Blob([new Uint8Array(1024)], { type: 'audio/webm;codecs=opus' });
+    await expect(prepareVoiceUploadBlob(rawWebm)).rejects.toThrow(
+      /could not be decoded into valid audio/i
+    );
+  });
 });

@@ -375,3 +375,44 @@ def test_voice_service_aligns_wav_container_extension_and_falls_back_to_sarvam()
     asyncio.run(_run())
     assert 'filename="zvoice_recording.wav"' in seen_groq_raw[0]
     assert "Content-Type: audio/wav\r\n" in seen_groq_raw[0]
+
+
+def test_voice_service_preserves_primary_sarvam_error_when_all_fallbacks_fail() -> None:
+    def sarvam_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "Sarvam rejected audio codec"}})
+
+    def groq_handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": {"message": "could not process file"}})
+
+    settings = Settings(
+        sarvam_api_key="test-sarvam",
+        groq_api_key="test-groq",
+        voice_provider="auto",
+    )
+    assert settings.gemini_stt_model == "gemini-3.5-flash-lite"
+
+    async def _run() -> None:
+        async with (
+            httpx.AsyncClient(transport=httpx.MockTransport(sarvam_handler)) as sc,
+            httpx.AsyncClient(transport=httpx.MockTransport(groq_handler)) as gc,
+        ):
+            service = VoiceService(
+                settings=settings,
+                providers={
+                    "sarvam": SarvamSaarasProvider(settings=settings, http_client=sc),
+                    "groq": GroqWhisperProvider(settings=settings, http_client=gc),
+                },
+            )
+            with pytest.raises(VoiceTranscriptionError) as exc_info:
+                await service.transcribe_audio(
+                    audio_bytes=_make_tone_wav(),
+                    filename="cmd.wav",
+                    content_type="audio/wav",
+                    language_code="ta-en",
+                )
+            msg = exc_info.value.message
+            assert "Sarvam AI Saaras" in msg
+            assert "Sarvam rejected audio codec" in msg
+            assert "Groq Whisper" in msg
+
+    asyncio.run(_run())

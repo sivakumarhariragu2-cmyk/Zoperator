@@ -61,14 +61,42 @@ export class ApiError extends Error {
   }
 }
 
-const ENV_API_BASE_URL = (
-  import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8001'
-).replace(/\/+$/, '');
+interface ZOperatorDesktopBridge {
+  appName?: string;
+  isDesktop?: boolean;
+  platform?: string;
+  apiBaseUrl?: string;
+  wsBaseUrl?: string;
+}
 
-const ENV_WS_BASE_URL = (
-  import.meta.env.VITE_WS_BASE_URL ||
-  ENV_API_BASE_URL.replace(/^http/i, 'ws')
-).replace(/\/+$/, '');
+export function resolveDefaultEndpoints(): { apiBaseUrl: string; wsBaseUrl: string } {
+  const desktopBridge =
+    typeof window !== 'undefined'
+      ? (window as Window & { zoperatorDesktop?: ZOperatorDesktopBridge }).zoperatorDesktop
+      : undefined;
+
+  const apiBaseUrl = (
+    desktopBridge?.apiBaseUrl ||
+    import.meta.env.VITE_API_BASE_URL ||
+    'http://127.0.0.1:8001'
+  ).replace(/\/+$/, '');
+
+  const wsBaseUrl = desktopBridge?.apiBaseUrl
+    ? (desktopBridge.wsBaseUrl || desktopBridge.apiBaseUrl.replace(/^http/i, 'ws')).replace(
+        /\/+$/,
+        ''
+      )
+    : (
+        desktopBridge?.wsBaseUrl ||
+        import.meta.env.VITE_WS_BASE_URL ||
+        apiBaseUrl.replace(/^http/i, 'ws')
+      ).replace(/\/+$/, '');
+
+  return { apiBaseUrl, wsBaseUrl };
+}
+
+const { apiBaseUrl: ENV_API_BASE_URL, wsBaseUrl: ENV_WS_BASE_URL } =
+  resolveDefaultEndpoints();
 
 /**
  * FastAPI HTTP + WebSocket client for Z-Operator.

@@ -14,7 +14,11 @@ import {
   X,
 } from 'lucide-react';
 import { apiClient } from '../../services/api';
-import { prepareVoiceUploadBlob } from './audioUtils';
+import {
+  prepareVoiceUploadBlob,
+  startPcmWavCapture,
+  type PcmWavCaptureSession,
+} from './audioUtils';
 import type {
   TaskRun,
   VoiceLanguageOption,
@@ -91,6 +95,7 @@ export const ZVoicePanel: React.FC<ZVoicePanelProps> = ({
   const [hasSubmittedTask, setHasSubmittedTask] = useState(false);
 
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const pcmCaptureRef = useRef<PcmWavCaptureSession | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<BlobPart[]>([]);
   const timerRef = useRef<number | null>(null);
@@ -143,6 +148,10 @@ export const ZVoicePanel: React.FC<ZVoicePanelProps> = ({
   const toggleVoiceAssistant = () => {
     if (voiceEnabled) {
       cancelledRef.current = true;
+      if (pcmCaptureRef.current) {
+        pcmCaptureRef.current.cancel();
+        pcmCaptureRef.current = null;
+      }
       if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
         mediaRecorderRef.current.stop();
       }
@@ -195,8 +204,7 @@ export const ZVoicePanel: React.FC<ZVoicePanelProps> = ({
     if (
       typeof navigator === 'undefined' ||
       !navigator.mediaDevices ||
-      typeof navigator.mediaDevices.getUserMedia !== 'function' ||
-      typeof MediaRecorder === 'undefined'
+      typeof navigator.mediaDevices.getUserMedia !== 'function'
     ) {
       setErrorMsg(
         'Audio recording is not supported in this browser. Use a modern Chromium/Chrome browser.'
@@ -210,55 +218,90 @@ export const ZVoicePanel: React.FC<ZVoicePanelProps> = ({
       chunksRef.current = [];
       cancelledRef.current = false;
 
-      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/webm')
-        ? 'audio/webm'
-        : '';
-      const recorder = preferredMime
-        ? new MediaRecorder(stream, { mimeType: preferredMime })
-        : new MediaRecorder(stream);
-
-      recorder.ondataavailable = (ev: BlobEvent) => {
-        if (ev.data && ev.data.size > 0) {
-          chunksRef.current.push(ev.data);
+      const pcmSession = startPcmWavCapture(stream);
+      if (pcmSession) {
+        pcmCaptureRef.current = pcmSession;
+      } else {
+        if (typeof MediaRecorder === 'undefined') {
+          stopMediaTracks();
+          setErrorMsg(
+            'Audio recording is not supported in this browser. Use a modern Chromium/Chrome browser.'
+          );
+          return;
         }
-      };
+        const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+          ? 'audio/webm;codecs=opus'
+          : MediaRecorder.isTypeSupported('audio/webm')
+          ? 'audio/webm'
+          : '';
+        const recorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
 
-      recorder.onstop = () => {
-        const mimeType = recorder.mimeType || 'audio/webm';
-        const chunks = chunksRef.current;
-        chunksRef.current = [];
-        stopMediaTracks();
-        if (cancelledRef.current) return;
-        const audioBlob = new Blob(chunks, { type: mimeType });
-        void transcribeBlob(audioBlob);
-      };
+        recorder.ondataavailable = (ev: BlobEvent) => {
+          if (ev.data && ev.data.size > 0) {
+            chunksRef.current.push(ev.data);
+          }
+        };
 
-      mediaRecorderRef.current = recorder;
+        recorder.onstop = () => {
+          const mimeType = recorder.mimeType || 'audio/webm';
+          const chunks = chunksRef.current;
+          chunksRef.current = [];
+          stopMediaTracks();
+          if (cancelledRef.current) return;
+          const audioBlob = new Blob(chunks, { type: mimeType });
+          void transcribeBlob(audioBlob);
+        };
+
+        mediaRecorderRef.current = recorder;
+        recorder.start(250);
+      }
+
       setElapsedSec(0);
       setStage('listening');
-      recorder.start(250);
 
       timerRef.current = window.setInterval(() => {
         setElapsedSec((prev) => {
           if (prev + 1 >= 60) {
             // Auto-stop at 60s to keep payload bounded
-            if (mediaRecorderRef.current && mediaRecorderRef.current.state === 'recording') {
-              mediaRecorderRef.current.stop();
-            }
+            void stopRecording();
           }
           return prev + 1;
         });
       }, 1000);
     } catch (err) {
+      if (pcmCaptureRef.current) {
+        pcmCaptureRef.current.cancel();
+        pcmCaptureRef.current = null;
+      }
       stopMediaTracks();
       setErrorMsg(mapMicError(err));
       setStage(transcript.trim() ? 'review' : 'ready');
     }
   };
 
-  const stopRecording = () => {
+  const stopRecording = async () => {
+    if (pcmCaptureRef.current) {
+      const session = pcmCaptureRef.current;
+      pcmCaptureRef.current = null;
+      stopMediaTracks();
+      try {
+        const wavBlob = await session.stop();
+        if (!cancelledRef.current) {
+          void transcribeBlob(wavBlob);
+        }
+      } catch (err) {
+        setErrorMsg(
+          err instanceof Error
+            ? err.message
+            : 'Recording failed validation. Please record again.'
+        );
+        setStage(transcript.trim() ? 'review' : 'ready');
+      }
+      return;
+    }
+
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     } else {
@@ -270,6 +313,10 @@ export const ZVoicePanel: React.FC<ZVoicePanelProps> = ({
   const cancelRecording = () => {
     cancelledRef.current = true;
     chunksRef.current = [];
+    if (pcmCaptureRef.current) {
+      pcmCaptureRef.current.cancel();
+      pcmCaptureRef.current = null;
+    }
     if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
       mediaRecorderRef.current.stop();
     }

@@ -86,15 +86,158 @@ function linearResample(
   return out;
 }
 
+export interface PcmWavCaptureSession {
+  stop: () => Promise<Blob>;
+  cancel: () => void;
+}
+
+function mergeFloat32Chunks(chunks: Float32Array[]): Float32Array {
+  let total = 0;
+  for (const chunk of chunks) {
+    total += chunk.length;
+  }
+  const out = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function validateAndEncodeMonoWav(
+  mono: Float32Array,
+  sampleRate: number
+): { blob: Blob; durationSec: number } {
+  const durationSec = sampleRate > 0 ? mono.length / sampleRate : 0;
+  if (mono.length === 0 || durationSec < MIN_DURATION_SECONDS) {
+    throw new Error(
+      'Recording is too short. Please hold the microphone and speak clearly.'
+    );
+  }
+  let peak = 0;
+  for (let i = 0; i < mono.length; i += 1) {
+    const abs = Math.abs(mono[i]);
+    if (abs > peak) peak = abs;
+  }
+  if (peak < 0.001) {
+    throw new Error(
+      'No speech detected (recording appears silent). Check your microphone.'
+    );
+  }
+  const resampled = linearResample(mono, sampleRate, TARGET_SAMPLE_RATE);
+  return {
+    blob: encodePcmWav(resampled, TARGET_SAMPLE_RATE),
+    durationSec,
+  };
+}
+
+/**
+ * Capture raw microphone PCM directly via Web Audio API and encode to a
+ * 16 kHz mono 16-bit PCM WAV blob on stop(). Returns null if Web Audio
+ * capture is unavailable so caller can fall back to MediaRecorder.
+ */
+export function startPcmWavCapture(
+  stream: MediaStream
+): PcmWavCaptureSession | null {
+  if (typeof window === 'undefined') return null;
+
+  const AudioCtx =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+
+  if (!AudioCtx) return null;
+
+  let ctx: AudioContext | null = null;
+  try {
+    ctx = new AudioCtx();
+    if (
+      typeof ctx.createMediaStreamSource !== 'function' ||
+      typeof ctx.createScriptProcessor !== 'function'
+    ) {
+      void ctx.close().catch(() => {});
+      return null;
+    }
+
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    const sinkGain = ctx.createGain();
+    sinkGain.gain.value = 0;
+
+    const chunks: Float32Array[] = [];
+    let closed = false;
+
+    processor.onaudioprocess = (event: AudioProcessingEvent) => {
+      if (closed) return;
+      const input = event.inputBuffer.getChannelData(0);
+      if (input && input.length > 0) {
+        chunks.push(new Float32Array(input));
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(sinkGain);
+    sinkGain.connect(ctx.destination);
+
+    if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+      void ctx.resume().catch(() => {});
+    }
+
+    const sampleRate = ctx.sampleRate || 48000;
+
+    const cleanup = async () => {
+      if (closed) return;
+      closed = true;
+      try {
+        processor.onaudioprocess = null;
+        source.disconnect();
+        processor.disconnect();
+        sinkGain.disconnect();
+      } catch {
+        // Ignore disconnect errors on already-closed graph
+      }
+      try {
+        await ctx?.close();
+      } catch {
+        // Ignore close errors
+      }
+    };
+
+    return {
+      stop: async () => {
+        await cleanup();
+        const merged = mergeFloat32Chunks(chunks);
+        return validateAndEncodeMonoWav(merged, sampleRate).blob;
+      },
+      cancel: () => {
+        chunks.length = 0;
+        void cleanup();
+      },
+    };
+  } catch {
+    if (ctx) {
+      void ctx.close().catch(() => {});
+    }
+    return null;
+  }
+}
+
 /**
  * Decode browser/Electron MediaRecorder audio (e.g. audio/webm;codecs=opus)
  * and convert to 16 kHz mono PCM WAV so Groq Whisper, Sarvam, and Gemini all
  * receive a clean, standard media container. Falls back to the original blob
- * when Web Audio APIs are unavailable (such as in headless unit tests).
+ * only when Web Audio APIs are unavailable (such as in headless unit tests);
+ * when AudioContext is present and decoding fails, throws a clear error
+ * instead of silently uploading an invalid WebM stream.
  */
 export async function prepareVoiceUploadBlob(
   blob: Blob
 ): Promise<PreparedAudioUpload> {
+  if (blob.type === 'audio/wav' && blob.size >= 44) {
+    return { blob, durationSec: null, converted: false };
+  }
+
   if (typeof window === 'undefined' || typeof blob.arrayBuffer !== 'function') {
     return { blob, durationSec: null, converted: false };
   }
@@ -119,22 +262,13 @@ export async function prepareVoiceUploadBlob(
     }
 
     const mono = mixToMono(decoded);
-    let peak = 0;
-    for (let i = 0; i < mono.length; i += 1) {
-      const abs = Math.abs(mono[i]);
-      if (abs > peak) peak = abs;
-    }
-    if (peak < 0.001) {
-      throw new Error(
-        'No speech detected (recording appears silent). Check your microphone.'
-      );
-    }
-
-    const resampled = linearResample(mono, decoded.sampleRate, TARGET_SAMPLE_RATE);
-    const wavBlob = encodePcmWav(resampled, TARGET_SAMPLE_RATE);
+    const { blob: wavBlob, durationSec } = validateAndEncodeMonoWav(
+      mono,
+      decoded.sampleRate
+    );
     return {
       blob: wavBlob,
-      durationSec: decoded.duration,
+      durationSec,
       converted: true,
     };
   } catch (err) {
@@ -144,12 +278,9 @@ export async function prepareVoiceUploadBlob(
     ) {
       throw err;
     }
-    if (blob.size < 400) {
-      throw new Error(
-        'Audio recording was incomplete or corrupted. Please record again.'
-      );
-    }
-    return { blob, durationSec: null, converted: false };
+    throw new Error(
+      'Audio recording could not be decoded into valid audio. Please record again.'
+    );
   } finally {
     void ctx.close().catch(() => {});
   }
