@@ -296,12 +296,17 @@ async def run_task(
     task_id: str,
     db: Session = Depends(get_db),
     orchestrator: TaskOrchestrator = Depends(get_task_orchestrator),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ) -> Task:
     """Run the full autonomous pipeline: plan (if needed) -> execute -> verify."""
     stmt = select(Task).options(selectinload(Task.steps)).where(Task.id == task_id)
     task = db.scalar(stmt)
     if task is None:
         raise NotFoundError("Task", task_id)
+    if current_user is not None and not task.user_id:
+        task.user_id = current_user.id
+        db.commit()
+        db.refresh(task)
     if task.status == "paused":
         return task
     if task.parent_task_id and task.status == "queued" and task.plan_json is None:
@@ -432,6 +437,7 @@ async def continue_task(
     payload: TaskContinueRequest,
     db: Session = Depends(get_db),
     orchestrator: TaskOrchestrator = Depends(get_task_orchestrator),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ) -> TaskContinueResponse:
     """Continue a previous task with a new natural-language command, reusing persisted context."""
     stmt = select(Task).options(selectinload(Task.steps)).where(Task.id == task_id)
@@ -461,8 +467,10 @@ async def continue_task(
             else payload.strict_verification
         ),
         target_url=source_task.target_url,
+        browser_engine=source_task.browser_engine,
         workflow_id=source_task.workflow_id,
         parent_task_id=source_task.id,
+        user_id=current_user.id if current_user is not None else source_task.user_id,
     )
     db.add(new_task)
     db.flush()
@@ -509,6 +517,7 @@ async def replay_task(
     payload: Optional[TaskReplayRequest] = None,
     db: Session = Depends(get_db),
     orchestrator: TaskOrchestrator = Depends(get_task_orchestrator),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ) -> TaskReplayResponse:
     """Replay a task deterministically using its stored validated plan without re-planning."""
     source_task = db.get(Task, task_id)
@@ -564,8 +573,10 @@ async def replay_task(
             else req.strict_verification
         ),
         target_url=source_task.target_url,
+        browser_engine=source_task.browser_engine,
         workflow_id=source_task.workflow_id,
         parent_task_id=source_task.id,
+        user_id=current_user.id if current_user is not None else source_task.user_id,
         plan_json=copy.deepcopy(validated_plan.model_dump(mode="json")),
     )
     db.add(replay_task_row)
@@ -634,6 +645,7 @@ async def replay_task_from_step(
     payload: Optional[TaskStepReplayRequest] = None,
     db: Session = Depends(get_db),
     orchestrator: TaskOrchestrator = Depends(get_task_orchestrator),
+    current_user: Optional[User] = Depends(get_optional_current_user),
 ) -> TaskReplayResponse:
     """Replay a task deterministically starting from a selected step without re-planning."""
     stmt = select(Task).options(selectinload(Task.steps)).where(Task.id == task_id)
@@ -699,8 +711,10 @@ async def replay_task_from_step(
             else req.strict_verification
         ),
         target_url=source_task.target_url,
+        browser_engine=source_task.browser_engine,
         workflow_id=source_task.workflow_id,
         parent_task_id=source_task.id,
+        user_id=current_user.id if current_user is not None else source_task.user_id,
         plan_json=copy.deepcopy(validated_plan.model_dump(mode="json")),
         approved_steps_json=None,
         extracted_data_json=(

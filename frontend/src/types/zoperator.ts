@@ -6,8 +6,43 @@ export type NavSection =
   | 'execution-verification'
   | 'reports-history'
   | 'document-intelligence'
-  | 'cross-website'
   | 'generated-files';
+
+export interface VoiceLanguageOption {
+  code: string;
+  label: string;
+  nativeLabel: string;
+  supportsCodeMix: boolean;
+}
+
+export interface VoiceProviderStatus {
+  provider: string;
+  displayName: string;
+  configured: boolean;
+  available: boolean;
+  model: string;
+  description: string;
+  reason?: string | null;
+}
+
+export interface VoiceStatusResponse {
+  ready: boolean;
+  activeProvider?: string | null;
+  providers: VoiceProviderStatus[];
+  supportedLanguages: VoiceLanguageOption[];
+  maxAudioBytes: number;
+}
+
+export interface VoiceTranscribeResponse {
+  transcript: string;
+  languageCode: string;
+  detectedLanguage?: string | null;
+  provider: string;
+  model: string;
+  durationMs: number;
+  confidence?: number | null;
+  warnings: string[];
+}
 
 export type ConnectionState = 'connected' | 'connecting' | 'disconnected' | 'error';
 

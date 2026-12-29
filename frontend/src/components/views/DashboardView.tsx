@@ -23,6 +23,7 @@ import { EmeraldWaveform } from '../ui/EmeraldWaveform';
 import { EmptyState } from '../ui/EmptyState';
 import { GlassCard } from '../ui/GlassCard';
 import { StatusBadge } from '../ui/StatusBadge';
+import { ZVoicePanel } from '../voice/ZVoicePanel';
 
 export const DashboardView: React.FC = () => {
   const {
@@ -337,6 +338,13 @@ export const DashboardView: React.FC = () => {
             )}
           </div>
         </form>
+
+        {/* Z-Voice AI Assistant */}
+        <ZVoicePanel
+          isBackendConnected={isBackendConnected}
+          activeTask={activeTask}
+          onStartTask={(finalInstruction) => startTask(finalInstruction, executionMode)}
+        />
 
         {/* Suggested Tasks from Saved User Workflows */}
         <div className="mt-5">

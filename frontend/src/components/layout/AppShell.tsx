@@ -8,7 +8,6 @@ import {
   FileText,
   GitBranch,
   Globe,
-  Layers,
   LayoutDashboard,
   ListChecks,
   Mail,
@@ -41,7 +40,6 @@ const NAV_ITEMS: NavItem[] = [
   { id: 'reports-history', label: 'Reports & History', icon: FileBarChart2 },
   { id: 'document-intelligence', label: 'Document Intelligence', icon: FileText },
   { id: 'generated-files', label: 'Generated Files', icon: FileSpreadsheet },
-  { id: 'cross-website', label: 'Cross-Website Intelligence', icon: Layers },
 ];
 
 export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) => {

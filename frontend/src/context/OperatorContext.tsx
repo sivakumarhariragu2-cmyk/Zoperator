@@ -360,18 +360,19 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   }, [pushToast, refreshGmailStatus]);
 
   const refreshGeneratedFiles = useCallback(async () => {
-    if (!apiClient.getAuthToken()) {
-      setGeneratedFiles([]);
-      setGeneratedFilesError(null);
-      return;
-    }
     setGeneratedFilesLoading(true);
     setGeneratedFilesError(null);
     try {
       const files = await apiClient.listGeneratedFiles();
       setGeneratedFiles(files);
     } catch (err) {
-      setGeneratedFilesError(extractErrorMessage(err, 'Unable to load generated files'));
+      if (!apiClient.getAuthToken()) {
+        // Production Supabase requires sign-in (401); keep empty without error banner
+        setGeneratedFiles([]);
+        setGeneratedFilesError(null);
+      } else {
+        setGeneratedFilesError(extractErrorMessage(err, 'Unable to load generated files'));
+      }
     } finally {
       setGeneratedFilesLoading(false);
     }
@@ -380,7 +381,7 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
   const refreshAuthSession = useCallback(async () => {
     if (!apiClient.getAuthToken()) {
       setAuthUser(null);
-      setGeneratedFiles([]);
+      await refreshGeneratedFiles();
       return;
     }
     setAuthLoading(true);
@@ -821,10 +822,10 @@ export function OperatorProvider({ children }: { children: React.ReactNode }) {
         upsertTask(updated);
         await refreshData();
 
+        if (updated.status === 'completed' || updated.status === 'failed') {
+          void refreshGeneratedFiles();
+        }
         if (updated.status === 'completed') {
-          if (apiClient.getAuthToken()) {
-            void refreshGeneratedFiles();
-          }
           pushToast({
             title: 'Task Completed',
             description: `Executed ${updated.steps.length} step(s) successfully.`,

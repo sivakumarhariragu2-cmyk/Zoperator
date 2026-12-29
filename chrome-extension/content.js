@@ -32,6 +32,26 @@ function cleanText(el) {
   return el && el.innerText ? el.innerText.replace(/\s+/g, " ").trim() : "";
 }
 
+function capturePageDiagnostics() {
+  const cards = Array.from(
+    document.querySelectorAll('div[data-component-type="s-search-result"], .s-main-slot .s-result-item')
+  );
+  const visibleCards = cards.filter(isVisible).length;
+  const rawHtml = (document.documentElement && document.documentElement.outerHTML) || "";
+  const redactedHtml = rawHtml
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script>/gi, "<script>[REDACTED]</script>")
+    .replace(/<input[^>]*type=["']password["'][^>]*>/gi, '<input type="password" value="[REDACTED]">')
+    .replace(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g, "[REDACTED_EMAIL]");
+  return {
+    url: window.location.href || "",
+    title: document.title || "",
+    readyState: document.readyState || "",
+    totalCards: cards.length,
+    visibleCards,
+    html: redactedHtml.slice(0, 100000),
+  };
+}
+
 function detectCaptchaOrAntibot() {
   const url = (window.location.href || "").toLowerCase();
   const title = (document.title || "").toLowerCase();
@@ -112,17 +132,19 @@ function findElementByTarget(target) {
 
   // 2. Common search input heuristics
   const low = raw.toLowerCase();
-  if (low.includes("search")) {
+  if (low.includes("search") || low.includes("twotabsearchtextbox") || low.includes("field-keywords")) {
     for (const sel of [
       "#twotabsearchtextbox",
       'input[name="field-keywords"]',
+      "#nav-search-keywords",
       'input[name="q"]',
       'input[type="search"]',
       '[role="searchbox"]',
       'input[placeholder*="search" i]',
+      'input[aria-label*="search" i]',
     ]) {
       const el = document.querySelector(sel);
-      if (el && isVisible(el)) return el;
+      if (el && isVisible(el) && !el.disabled) return el;
     }
   }
 
@@ -154,7 +176,7 @@ function extractDomRecords() {
 
   // Amazon search result cards
   const amazonCards = Array.from(
-    document.querySelectorAll('div[data-component-type="s-search-result"][data-asin]')
+    document.querySelectorAll('.s-result-item[data-component-type="s-search-result"], div[data-component-type="s-search-result"][data-asin]')
   );
   if (amazonCards.length > 0) {
     const seenAsins = new Set();
@@ -162,14 +184,14 @@ function extractDomRecords() {
     const records = [];
     for (const card of amazonCards) {
       const asin = (card.getAttribute("data-asin") || "").trim();
-      if (!asin || seenAsins.has(asin)) continue;
       const linkCandidates = Array.from(card.querySelectorAll('a[href*="/dp/"]'));
       const linkEl =
         linkCandidates.find((a) => a.querySelector("h2") || a.closest("h2")) ||
         linkCandidates[0] ||
-        card.querySelector("h2 a[href], h2 a");
+        card.querySelector("h2 a[href], h2 a, a.a-link-normal[href]");
       const productUrl = linkEl && linkEl.href ? String(linkEl.href).trim() : "";
       if (!productUrl || !productUrl.startsWith("http") || seenUrls.has(productUrl)) continue;
+      if (asin && seenAsins.has(asin)) continue;
 
       const titleCandidates = Array.from(
         card.querySelectorAll('a[href*="/dp/"] h2 span, a[href*="/dp/"] h2, [data-cy="title-recipe"] h2 span, h2 span, h2')
@@ -179,14 +201,17 @@ function extractDomRecords() {
       const productName = titleCandidates.sort((a, b) => b.length - a.length)[0] || "NOT FOUND";
       if (productName === "NOT FOUND") continue;
 
-      const offscreenPrice = card.querySelector(".a-price .a-offscreen");
-      const wholePrice = card.querySelector(".a-price-whole");
-      const symbolPrice = card.querySelector(".a-price-symbol");
+      const offscreenPrice = card.querySelector('.a-price:not(.a-text-price) .a-offscreen, .a-price .a-offscreen');
+      const wholePrice = card.querySelector('.a-price:not(.a-text-price) .a-price-whole, .a-price-whole');
+      const symbolPrice = card.querySelector('.a-price:not(.a-text-price) .a-price-symbol, .a-price-symbol');
       let currentPrice = cleanText(offscreenPrice);
       if (!currentPrice && wholePrice) {
         currentPrice = `${cleanText(symbolPrice) || "₹"}${cleanText(wholePrice)}`;
       }
       if (!currentPrice) currentPrice = "NOT FOUND";
+
+      const mrpEl = card.querySelector('.a-price.a-text-price .a-offscreen, span[data-a-strike="true"] .a-offscreen');
+      const mrp = cleanText(mrpEl) || "NOT FOUND";
 
       const ratingEl = card.querySelector('i[data-cy="reviews-ratings-slot"] span.a-icon-alt, span.a-icon-alt');
       const rating = cleanText(ratingEl) || "NOT FOUND";
@@ -203,12 +228,14 @@ function extractDomRecords() {
       );
       if (availMatch) availability = availMatch[1];
 
-      seenAsins.add(asin);
+      if (asin) seenAsins.add(asin);
       seenUrls.add(productUrl);
+      if (!domHrefs.includes(productUrl)) domHrefs.push(productUrl);
       records.push({
-        asin,
+        asin: asin || "NOT FOUND",
         product_name: productName,
         current_price: currentPrice,
+        mrp,
         rating,
         review_count: reviewCount,
         product_url: productUrl,
@@ -216,7 +243,9 @@ function extractDomRecords() {
       });
       if (records.length >= 10) break;
     }
-    return { recordType: "product", domHrefs, records };
+    if (records.length > 0) {
+      return { recordType: "product", domHrefs, records };
+    }
   }
 
   // Generic cards/articles fallback
@@ -546,7 +575,59 @@ function executeAllowlistedAction(cmd) {
     };
   }
 
+function isAmazonHost() {
+  const host = (window.location.hostname || "").toLowerCase();
+  return host === "amazon.com" || host.startsWith("amazon.") || host.includes(".amazon.");
+}
+
+function isAmazonSearchTarget(target) {
+  const low = (target || "").toLowerCase();
+  return (
+    low.includes("twotabsearchtextbox") ||
+    low.includes("field-keywords") ||
+    low.includes("nav-search-keywords") ||
+    low.includes("search")
+  );
+}
+
+function isAmazonSubmitTarget(target) {
+  const low = (target || "").toLowerCase();
+  return (
+    low.includes("nav-search-submit") ||
+    low.includes("submit") ||
+    low.includes("search") ||
+    low === "go"
+  );
+}
+
+function hasAmazonSearchResults() {
+  const cards = document.querySelectorAll(
+    'div[data-component-type="s-search-result"], .s-main-slot .s-result-item'
+  );
+  return Array.from(cards).some(isVisible);
+}
+
   if (action === "click") {
+    if (
+      isAmazonHost() &&
+      (window.location.pathname || "").toLowerCase().startsWith("/s") &&
+      isAmazonSubmitTarget(cmd.target)
+    ) {
+      if (hasAmazonSearchResults()) {
+        return {
+          status: "completed",
+          current_url: window.location.href,
+          page_title: document.title,
+          note: "Amazon search results already loaded.",
+        };
+      }
+      return {
+        status: "failed",
+        current_url: window.location.href,
+        page_title: document.title,
+        error_message: "Amazon search results did not become visible.",
+      };
+    }
     const el = findElementByTarget(cmd.target);
     if (!el) {
       return {
@@ -554,6 +635,7 @@ function executeAllowlistedAction(cmd) {
         current_url: window.location.href,
         page_title: document.title,
         error_message: `Clickable element not found for '${cmd.target}'.`,
+        diagnostics: capturePageDiagnostics(),
       };
     }
     el.scrollIntoView({ block: "center" });
@@ -567,13 +649,25 @@ function executeAllowlistedAction(cmd) {
   }
 
   if (action === "type") {
+    const val = String(cmd.value || "");
     const el = findElementByTarget(cmd.target);
     if (!el) {
+      if (isAmazonHost() && isAmazonSearchTarget(cmd.target) && val.trim()) {
+        const searchUrl = `${window.location.origin}/s?k=${encodeURIComponent(val.trim())}`;
+        window.location.assign(searchUrl);
+        return {
+          status: "completed",
+          current_url: searchUrl,
+          page_title: document.title,
+          note: `Amazon search input unavailable; navigated directly to '${searchUrl}'.`,
+        };
+      }
       return {
         status: "failed",
         current_url: window.location.href,
         page_title: document.title,
         error_message: `Input field not found for '${cmd.target}'.`,
+        diagnostics: capturePageDiagnostics(),
       };
     }
     if (el.type && el.type.toLowerCase() === "password") {
@@ -584,15 +678,21 @@ function executeAllowlistedAction(cmd) {
         login_reason: "Password fields must be entered manually by the user.",
       };
     }
-    const val = String(cmd.value || "");
     el.focus();
     el.value = val;
     el.dispatchEvent(new Event("input", { bubbles: true }));
     el.dispatchEvent(new Event("change", { bubbles: true }));
 
-    // If it's a search box, submit its parent form or press Enter automatically
+    // If it's a search box, submit via submit button or parent form
     const lowTarget = (cmd.target || "").toLowerCase();
-    if (lowTarget.includes("search") && el.form) {
+    if (isAmazonHost() && isAmazonSearchTarget(cmd.target)) {
+      const submitBtn = document.querySelector("#nav-search-submit-button, input[type='submit'][value='Go']");
+      if (submitBtn && isVisible(submitBtn)) {
+        submitBtn.click();
+      } else if (el.form) {
+        el.form.submit();
+      }
+    } else if (lowTarget.includes("search") && el.form) {
       el.form.submit();
     }
     return {

@@ -289,6 +289,7 @@ class BrowserUseEngine:
                         "product_name": name,
                         "price": str(item.get("current_price") or "").strip() or "NOT FOUND",
                         "current_price": str(item.get("current_price") or "").strip() or "NOT FOUND",
+                        "mrp": str(item.get("mrp") or "").strip() or "NOT FOUND",
                         "rating": str(item.get("rating") or "").strip() or "NOT FOUND",
                         "review_count": str(item.get("review_count") or "").strip() or "NOT FOUND",
                         "url": url,

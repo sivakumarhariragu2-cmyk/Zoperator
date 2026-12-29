@@ -12,6 +12,7 @@ import openpyxl
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.core.auth import ensure_local_operator_user
 from app.core.config import Settings, get_settings
 from app.core.exceptions import AppError, NotFoundError
 from app.models.generated_file import GeneratedFile
@@ -22,6 +23,15 @@ logger = logging.getLogger("zoperator.generated_files")
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 XLSM_MIME = "application/vnd.ms-excel.sheet.macroEnabled.12"
 XLS_MIME = "application/vnd.ms-excel"
+PDF_MIME = "application/pdf"
+DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+CSV_MIME = "text/csv"
+JSON_MIME = "application/json"
+TEXT_MIME = "text/plain"
+
+SUPPORTED_GENERATED_EXTENSIONS = frozenset(
+    {".xlsx", ".xlsm", ".xls", ".pdf", ".docx", ".csv", ".json", ".txt"}
+)
 
 
 def _mime_for_ext(ext: str) -> str:
@@ -30,6 +40,16 @@ def _mime_for_ext(ext: str) -> str:
         return XLSM_MIME
     if low == ".xls":
         return XLS_MIME
+    if low == ".pdf":
+        return PDF_MIME
+    if low == ".docx":
+        return DOCX_MIME
+    if low == ".csv":
+        return CSV_MIME
+    if low == ".json":
+        return JSON_MIME
+    if low == ".txt":
+        return TEXT_MIME
     return XLSX_MIME
 
 
@@ -204,30 +224,55 @@ def _download_bytes_from_supabase(
     return file_resp.content
 
 
-def persist_generated_excel(
+def validate_generated_file_bytes(local_path: Path) -> bytes:
+    """Validate that a generated file exists, is non-empty, and matches its declared format."""
+    if not local_path.is_file():
+        raise AppError(
+            message=f"Generated file '{local_path.name}' was not found on disk.",
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+        )
+    ext = local_path.suffix.lower()
+    if ext not in SUPPORTED_GENERATED_EXTENSIONS:
+        raise AppError(
+            message=f"Unsupported generated file format '{ext}'.",
+            status_code=status.HTTP_400_BAD_REQUEST,
+        )
+    if ext in (".xlsx", ".xlsm", ".xls"):
+        return validate_excel_workbook_bytes(local_path)
+    raw = local_path.read_bytes()
+    if not raw:
+        raise AppError(
+            message=f"Generated file '{local_path.name}' is empty (0 bytes).",
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+        )
+    return raw
+
+
+def persist_generated_file(
     db: Session,
     task: Task,
     local_path: Path,
     settings: Optional[Settings] = None,
 ) -> Optional[GeneratedFile]:
     """
-    Validate a generated Excel workbook, upload to Supabase Storage (when configured),
-    and persist a user-owned GeneratedFile record in the database.
-    Reconciles by cleaning up the uploaded object if DB commit fails.
+    Validate a generated file (Excel, PDF, DOCX, CSV, JSON, TXT), upload to Supabase Storage
+    when configured, and persist a GeneratedFile record in the database.
+    In local mode (without Supabase), registers files under the task's user or local-operator
+    so they appear immediately in Generated Files.
     """
     cfg = settings or get_settings()
     use_supabase = is_supabase_storage_configured(cfg)
 
-    if not task.user_id:
+    owner_user_id = task.user_id
+    if not owner_user_id:
         if use_supabase:
             raise AppError(
-                message="Authentication required to save generated Excel files to persistent storage.",
+                message="Authentication required to save generated files to persistent storage.",
                 status_code=status.HTTP_401_UNAUTHORIZED,
             )
-        # Local unauthenticated presentation mode: keep local file without forcing login
-        return None
+        owner_user_id = ensure_local_operator_user(db).id
 
-    content = validate_excel_workbook_bytes(local_path)
+    content = validate_generated_file_bytes(local_path)
     sha256 = hashlib.sha256(content).hexdigest()
     original_filename = local_path.name
     ext = local_path.suffix.lower()
@@ -236,7 +281,7 @@ def persist_generated_excel(
     # Idempotency guard: avoid duplicate records on retries for the same task/file/hash
     existing = db.scalar(
         select(GeneratedFile).where(
-            GeneratedFile.user_id == task.user_id,
+            GeneratedFile.user_id == owner_user_id,
             GeneratedFile.task_id == task.id,
             GeneratedFile.original_filename == original_filename,
             GeneratedFile.sha256 == sha256,
@@ -249,8 +294,9 @@ def persist_generated_excel(
     file_id = f"file-{uuid.uuid4().hex[:12]}"
 
     if use_supabase:
+        prefix = "generated-excel" if ext in (".xlsx", ".xlsm", ".xls") else "generated-files"
         object_path = (
-            f"generated-excel/{task.user_id}/{now.year:04d}/{now.month:02d}/{file_id}{ext}"
+            f"{prefix}/{owner_user_id}/{now.year:04d}/{now.month:02d}/{file_id}{ext}"
         )
         bucket = cfg.supabase_storage_bucket.strip()
         _upload_bytes_to_supabase(
@@ -268,7 +314,7 @@ def persist_generated_excel(
 
     record = GeneratedFile(
         id=file_id,
-        user_id=task.user_id,
+        user_id=owner_user_id,
         task_id=task.id,
         original_filename=original_filename,
         storage_path=storage_path,
@@ -293,6 +339,16 @@ def persist_generated_excel(
             message=f"Failed to persist generated file metadata: {exc}",
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         ) from exc
+
+
+def persist_generated_excel(
+    db: Session,
+    task: Task,
+    local_path: Path,
+    settings: Optional[Settings] = None,
+) -> Optional[GeneratedFile]:
+    """Validate and register a generated Excel workbook in the database."""
+    return persist_generated_file(db, task, local_path, settings=settings)
 
 
 def list_user_generated_files(db: Session, user_id: str) -> List[GeneratedFile]:

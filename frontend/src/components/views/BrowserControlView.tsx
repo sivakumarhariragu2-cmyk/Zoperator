@@ -67,12 +67,7 @@ export const BrowserControlView: React.FC = () => {
   const [urlInput, setUrlInput] = useState<string>('');
   const [screenshot, setScreenshot] = useState<BrowserSessionScreenshot | null>(null);
   const [crossBrowserUrl, setCrossBrowserUrl] = useState<string>('https://example.com');
-  const [crossBrowserEngines, setCrossBrowserEngines] = useState<string[]>([
-    'chromium',
-    'firefox',
-    'webkit',
-    'msedge',
-  ]);
+  const [crossBrowserEngines] = useState<string[]>(['chromium']);
   const [crossBrowserReport, setCrossBrowserReport] =
     useState<CrossBrowserCheckResponse | null>(null);
   const [crossBrowserError, setCrossBrowserError] = useState<string | null>(null);
@@ -244,17 +239,12 @@ export const BrowserControlView: React.FC = () => {
             onChange={(e) => setSelectedEngine(e.target.value)}
             className="rounded-xl border border-white/10 bg-black/50 px-3 py-2 text-xs text-zinc-100 focus:border-emerald-500/50 focus:outline-none"
           >
-            {(engines.length > 0
-              ? engines
-              : [
-                  { engine: 'chromium', displayName: 'Chromium', available: true },
-                  { engine: 'firefox', displayName: 'Firefox', available: false },
-                  { engine: 'webkit', displayName: 'WebKit', available: false },
-                  { engine: 'msedge', displayName: 'Microsoft Edge', available: false },
-                ]
+            {(engines.filter((eng) => eng.engine === 'chromium').length > 0
+              ? engines.filter((eng) => eng.engine === 'chromium')
+              : [{ engine: 'chromium', displayName: 'Chromium', available: true }]
             ).map((eng) => (
               <option key={eng.engine} value={eng.engine}>
-                {eng.displayName} {eng.available ? '' : '(Unavailable)'}
+                {eng.displayName}
               </option>
             ))}
           </select>
@@ -566,31 +556,11 @@ export const BrowserControlView: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex flex-wrap gap-3 text-xs text-zinc-300">
-            {['chromium', 'firefox', 'webkit', 'msedge'].map((engKey) => {
-              const info = engines.find((i) => i.engine === engKey);
-              const checked = crossBrowserEngines.includes(engKey);
-              return (
-                <label key={engKey} className="inline-flex items-center gap-1.5 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={checked}
-                    onChange={(e) => {
-                      if (e.target.checked) {
-                        setCrossBrowserEngines((prev) => [...prev, engKey]);
-                      } else {
-                        setCrossBrowserEngines((prev) => prev.filter((x) => x !== engKey));
-                      }
-                    }}
-                    className="rounded border-white/20 bg-black/50 text-emerald-500"
-                  />
-                  <span>{info?.displayName ?? engKey}</span>
-                  {info && !info.available && (
-                    <span className="text-[10px] text-amber-300">(Unavailable)</span>
-                  )}
-                </label>
-              );
-            })}
+          <div className="flex flex-wrap items-center gap-3 text-xs text-zinc-300">
+            <span className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-emerald-200">
+              <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+              Chromium (Default)
+            </span>
           </div>
         </form>
 

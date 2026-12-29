@@ -3,7 +3,6 @@ import { AnimatePresence, motion } from 'framer-motion';
 import { AppShell } from './components/layout/AppShell';
 import { SettingsModal } from './components/settings/SettingsModal';
 import { BrowserControlView } from './components/views/BrowserControlView';
-import { CrossWebsiteView } from './components/views/CrossWebsiteView';
 import { DashboardView } from './components/views/DashboardView';
 import { DocumentIntelligenceView } from './components/views/DocumentIntelligenceView';
 import { ExecutionVerificationView } from './components/views/ExecutionVerificationView';
@@ -32,8 +31,6 @@ const ActiveWorkspace: React.FC = () => {
         return <ReportsHistoryView />;
       case 'document-intelligence':
         return <DocumentIntelligenceView />;
-      case 'cross-website':
-        return <CrossWebsiteView />;
       case 'generated-files':
         return <GeneratedFilesView />;
       default:

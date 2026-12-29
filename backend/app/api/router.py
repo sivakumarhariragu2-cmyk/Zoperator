@@ -10,6 +10,7 @@ from app.api.routes import (
     health,
     sessions,
     tasks,
+    voice,
     workflows,
 )
 
@@ -24,3 +25,4 @@ api_router.include_router(documents.router)
 api_router.include_router(generated_files.router)
 api_router.include_router(cross_website.router)
 api_router.include_router(extension.router)
+api_router.include_router(voice.router)

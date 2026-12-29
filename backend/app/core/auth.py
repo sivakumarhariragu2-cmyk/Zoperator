@@ -10,20 +10,35 @@ from fastapi import Depends, Header, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.core.config import Settings, get_settings
+from app.core.config import BACKEND_DIR, Settings, get_settings
 from app.core.exceptions import AppError
 from app.db.session import get_db
 from app.models.user import User
 
-_DEV_FALLBACK_SECRET = secrets.token_hex(32)
+_DEV_SECRET_FILE = BACKEND_DIR / ".auth_dev_secret"
+_DEV_FALLBACK_SECRET: Optional[str] = None
 
 
 def _get_signing_key(settings: Settings) -> bytes:
+    global _DEV_FALLBACK_SECRET
     configured = (settings.auth_secret_key or "").strip()
     if configured:
         return configured.encode("utf-8")
-    # Deterministic per-process fallback for local dev when AUTH_SECRET_KEY is unset
-    return _DEV_FALLBACK_SECRET.encode("utf-8")
+    if _DEV_FALLBACK_SECRET:
+        return _DEV_FALLBACK_SECRET.encode("utf-8")
+    try:
+        if _DEV_SECRET_FILE.is_file():
+            existing = _DEV_SECRET_FILE.read_text(encoding="utf-8").strip()
+            if existing:
+                _DEV_FALLBACK_SECRET = existing
+                return existing.encode("utf-8")
+        generated = secrets.token_hex(32)
+        _DEV_SECRET_FILE.write_text(generated, encoding="utf-8")
+        _DEV_FALLBACK_SECRET = generated
+        return generated.encode("utf-8")
+    except OSError:
+        _DEV_FALLBACK_SECRET = secrets.token_hex(32)
+        return _DEV_FALLBACK_SECRET.encode("utf-8")
 
 
 def hash_password(password: str) -> str:
@@ -124,3 +139,49 @@ def get_current_user(
             status_code=status.HTTP_401_UNAUTHORIZED,
         )
     return user
+
+
+LOCAL_OPERATOR_USER_ID = "local-operator"
+LOCAL_OPERATOR_EMAIL = "local@zoperator.local"
+
+
+def ensure_local_operator_user(db: Session) -> User:
+    """Return or create the deterministic local workspace user when Supabase auth is not active."""
+    user = db.scalar(select(User).where(User.id == LOCAL_OPERATOR_USER_ID))
+    if user is not None:
+        return user
+    user = User(
+        id=LOCAL_OPERATOR_USER_ID,
+        email=LOCAL_OPERATOR_EMAIL,
+        password_hash=hash_password(secrets.token_hex(24)),
+        display_name="Local Operator",
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    return user
+
+
+def get_generated_files_user(
+    user: Optional[User] = Depends(get_optional_current_user),
+    db: Session = Depends(get_db),
+    settings: Settings = Depends(get_settings),
+) -> User:
+    """
+    Resolve the owner for Generated Files endpoints:
+    - Authenticated bearer user when signed in.
+    - Local workspace operator user in local mode (when Supabase Storage is not configured).
+    """
+    if user is not None:
+        return user
+    has_supabase = bool(
+        (settings.supabase_url or "").strip()
+        and (settings.supabase_service_role_key or "").strip()
+        and (settings.supabase_storage_bucket or "").strip()
+    )
+    if not has_supabase:
+        return ensure_local_operator_user(db)
+    raise AppError(
+        message="Authentication required. Please sign in to access your files.",
+        status_code=status.HTTP_401_UNAUTHORIZED,
+    )

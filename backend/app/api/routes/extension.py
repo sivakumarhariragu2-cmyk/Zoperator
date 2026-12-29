@@ -132,7 +132,12 @@ def get_next_extension_command(
 ) -> ExtensionNextCommandResponse:
     """Poll for the next validated allowlisted command for this Chrome Extension."""
     cmd = bridge.pop_next_command(extension_id)
-    return ExtensionNextCommandResponse(has_command=cmd is not None, command=cmd)
+    finished = bridge.pop_finished_tasks(extension_id)
+    return ExtensionNextCommandResponse(
+        has_command=cmd is not None,
+        command=cmd,
+        finished_task_ids=finished,
+    )
 
 
 @router.post("/commands/{command_id}/result")

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Download,
   ExternalLink,
@@ -42,6 +42,10 @@ export const GeneratedFilesView: React.FC = () => {
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  useEffect(() => {
+    void refreshGeneratedFiles();
+  }, [refreshGeneratedFiles]);
 
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -102,7 +106,7 @@ export const GeneratedFilesView: React.FC = () => {
         )}
       </div>
 
-      {!authUser ? (
+      {!authUser && generatedFiles.length === 0 ? (
         <GlassCard className="mx-auto max-w-md p-6">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 items-center justify-center rounded-xl border border-emerald-500/30 bg-emerald-500/10 text-emerald-300">

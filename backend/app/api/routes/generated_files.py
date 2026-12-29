@@ -4,7 +4,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, Response, status
 from sqlalchemy.orm import Session
 
-from app.core.auth import get_current_user
+from app.core.auth import get_generated_files_user
 from app.core.config import Settings, get_settings
 from app.db.session import get_db
 from app.models.generated_file import GeneratedFile
@@ -38,7 +38,7 @@ def _to_response(record: GeneratedFile) -> GeneratedFileResponse:
 @router.get("", response_model=List[GeneratedFileResponse])
 def list_generated_files(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_generated_files_user),
 ) -> List[GeneratedFileResponse]:
     return [_to_response(r) for r in list_user_generated_files(db, current_user.id)]
 
@@ -47,7 +47,7 @@ def list_generated_files(
 def get_generated_file(
     file_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_generated_files_user),
 ) -> GeneratedFileResponse:
     return _to_response(get_user_generated_file(db, file_id, current_user.id))
 
@@ -56,7 +56,7 @@ def get_generated_file(
 def download_generated_file(
     file_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_generated_files_user),
     settings: Settings = Depends(get_settings),
 ) -> Response:
     record, content = download_user_generated_file(
@@ -78,7 +78,7 @@ def download_generated_file(
 def remove_generated_file(
     file_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_generated_files_user),
     settings: Settings = Depends(get_settings),
 ) -> None:
     delete_user_generated_file(db, file_id, current_user.id, settings=settings)

@@ -101,6 +101,16 @@ class Settings(BaseSettings):
     sarvam_poll_interval_seconds: float = 1.5
     sarvam_timeout_seconds: float = 90.0
 
+    # Z-Voice AI Speech Recognition (modular providers; no mandatory paid API)
+    voice_provider: str = "auto"
+    sarvam_stt_base_url: str = "https://api.sarvam.ai/speech-to-text"
+    sarvam_stt_model: str = "saaras:v4"
+    gemini_stt_model: str = "gemini-2.5-flash"
+    groq_stt_model: str = "whisper-large-v3-turbo"
+    faster_whisper_model: str = "small"
+    voice_timeout_seconds: float = 30.0
+    voice_max_audio_bytes: int = 15 * 1024 * 1024
+
     # Production Supabase Storage (optional; local dev uses workspace_documents/)
     supabase_url: str = ""
     supabase_service_role_key: str = ""

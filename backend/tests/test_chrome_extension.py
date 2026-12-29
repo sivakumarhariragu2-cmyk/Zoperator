@@ -896,3 +896,360 @@ def test_chrome_extension_multiple_typed_records_counts_and_dedup(
         assert sr["records"][0]["buttons_status"] == "NOT FOUND"
     finally:
         app.dependency_overrides.pop(get_task_orchestrator, None)
+
+
+def test_chrome_extension_product_extract_followed_by_verify_extracted_records(
+    client: TestClient,
+) -> None:
+    bridge = ExtensionBridge()
+    pair = bridge.start_pairing()
+    bridge.complete_pairing(
+        pair["pairing_code"],
+        active_tab_url="https://www.amazon.in/s?k=shoes",
+        active_tab_title="Amazon.in : shoes",
+    )
+
+    fake_ai = MagicMock()
+    fake_ai.plan_task = AsyncMock(
+        return_value=TaskExecutionPlan(
+            task_objective="Extract 5 shoes and verify extracted product records",
+            ordered_steps=[
+                PlannedStep(
+                    step_number=1,
+                    action_type="extract",
+                    target_description=".s-result-item[data-component-type='s-search-result']",
+                    expected_outcome="Extract 5 products",
+                    verification_criteria="5 products extracted",
+                ),
+                PlannedStep(
+                    step_number=2,
+                    action_type="verify",
+                    target_description="extracted product records",
+                    expected_outcome="Verify 5 products",
+                    verification_criteria="5 records present",
+                ),
+            ],
+            verification_criteria=["5 products extracted and verified"],
+            provider="gemini",
+        )
+    )
+    orch = TaskOrchestrator(
+        ai_router=fake_ai,
+        browser_engine=MagicMock(),
+        extension_bridge=bridge,
+    )
+    app.dependency_overrides[get_task_orchestrator] = lambda: orch
+
+    from app.schemas.extension import ExtensionCommandResultRequest
+
+    dispatched_actions: List[str] = []
+    real_urls = [f"https://www.amazon.in/Shoe-{i}/dp/B0PROD000{i}" for i in range(1, 6)]
+
+    async def _dispatch(**kwargs: Any) -> Any:
+        dispatched_actions.append(kwargs["action"])
+        return ExtensionCommandResultRequest(
+            status="completed",
+            current_url="https://www.amazon.in/s?k=shoes",
+            page_title="Amazon.in : shoes",
+            record_type="product",
+            dom_hrefs=real_urls,
+            extracted_data=[
+                {
+                    "asin": f"B0PROD000{i}",
+                    "product_name": f"Product Shoe {i}",
+                    "current_price": f"₹{600 + i * 50}",
+                    "mrp": f"₹{1200 + i * 50}",
+                    "rating": "4.3 out of 5 stars",
+                    "review_count": "(2.1K)",
+                    "product_url": real_urls[i - 1],
+                    "availability": "NOT FOUND",
+                }
+                for i in range(1, 6)
+            ],
+        )
+
+    bridge.dispatch_command = _dispatch  # type: ignore[method-assign]
+    try:
+        c = client.post(
+            "/api/tasks",
+            json={
+                "prompt": "Extract 5 shoes from Amazon and verify extracted product records",
+                "mode": "autonomous",
+                "browser_engine": "chrome_extension",
+            },
+        )
+        assert c.status_code == 201
+        r = client.post(f"/api/tasks/{c.json()['id']}/run")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "completed"
+        # Step 2 verify must NOT be sent to the webpage DOM
+        assert dispatched_actions == ["extract"]
+        assert len(body["extractedData"]) == 5
+        assert body["structuredResults"]["totalExtracted"] == 5
+        assert body["structuredResults"]["records"][0]["mrp"] == "₹1250"
+        assert body["structuredResults"]["records"][0]["availability"] == "NOT FOUND"
+    finally:
+        app.dependency_overrides.pop(get_task_orchestrator, None)
+
+
+def test_chrome_extension_amazon_excel_task_never_falls_back_to_playwright_and_uses_search_url_fallback(
+    client: TestClient,
+    tmp_path,
+) -> None:
+    from app.schemas.extension import ExtensionCommandResultRequest
+    from app.services.excel_engine import ExcelAutomationEngine
+
+    bridge = ExtensionBridge()
+    pair = bridge.start_pairing()
+    bridge.complete_pairing(
+        pair["pairing_code"],
+        active_tab_url="https://www.amazon.in/",
+        active_tab_title="Amazon.in",
+    )
+
+    fake_ai = MagicMock()
+    fake_ai.plan_task = AsyncMock(
+        return_value=TaskExecutionPlan(
+            task_objective="Search for shoes on Amazon.in and save to Excel",
+            ordered_steps=[
+                PlannedStep(
+                    step_number=1,
+                    action_type="navigate",
+                    target_description="https://www.amazon.in",
+                    expected_outcome="Amazon.in loads",
+                    verification_criteria="Amazon.in loaded",
+                ),
+                PlannedStep(
+                    step_number=2,
+                    action_type="type",
+                    target_description="#twotabsearchtextbox",
+                    input_value="shoe",
+                    expected_outcome="Search for shoe",
+                    verification_criteria="Results loaded",
+                ),
+                PlannedStep(
+                    step_number=3,
+                    action_type="extract",
+                    target_description="div[data-component-type='s-search-result']",
+                    expected_outcome="5 shoes extracted",
+                    verification_criteria="5 shoes extracted",
+                ),
+                PlannedStep(
+                    step_number=4,
+                    action_type="excel_create",
+                    target_description=str(tmp_path / "shoe_demo.xlsx"),
+                    input_value="Shoes",
+                    expected_outcome="Workbook created",
+                    verification_criteria="Workbook created",
+                ),
+                PlannedStep(
+                    step_number=5,
+                    action_type="excel_save",
+                    target_description=str(tmp_path / "shoe_demo.xlsx"),
+                    expected_outcome="Workbook saved",
+                    verification_criteria="Workbook saved",
+                ),
+            ],
+            verification_criteria=["5 shoes extracted and saved"],
+            provider="gemini",
+        )
+    )
+    fake_browser = MagicMock()
+    excel_engine = ExcelAutomationEngine(use_com=False, allowed_roots=[str(tmp_path)])
+    orch = TaskOrchestrator(
+        ai_router=fake_ai,
+        browser_engine=fake_browser,
+        extension_bridge=bridge,
+        excel_engine=excel_engine,
+    )
+    app.dependency_overrides[get_task_orchestrator] = lambda: orch
+
+    dispatched: list[tuple[str, str]] = []
+    real_urls = [f"https://www.amazon.in/dp/B0SHOE000{i}" for i in range(1, 6)]
+
+    async def _dispatch(**kwargs):
+        action = kwargs["action"]
+        target = kwargs["target"]
+        dispatched.append((action, target))
+        if action == "navigate" and target == "https://www.amazon.in":
+            return ExtensionCommandResultRequest(
+                status="completed",
+                current_url="https://www.amazon.in/",
+                page_title="Amazon.in",
+            )
+        if action == "type":
+            return ExtensionCommandResultRequest(
+                status="failed",
+                current_url="https://www.amazon.in/",
+                page_title="Amazon.in",
+                error_message="Input field not found for '#twotabsearchtextbox'.",
+            )
+        if action == "navigate" and "amazon.in/s?k=shoe" in target:
+            return ExtensionCommandResultRequest(
+                status="completed",
+                current_url="https://www.amazon.in/s?k=shoe",
+                page_title="Amazon.in : shoe",
+            )
+        return ExtensionCommandResultRequest(
+            status="completed",
+            current_url="https://www.amazon.in/s?k=shoe",
+            page_title="Amazon.in : shoe",
+            record_type="product",
+            dom_hrefs=real_urls,
+            extracted_data=[
+                {
+                    "asin": f"B0SHOE000{i}",
+                    "product_name": f"Running Shoe {i}",
+                    "current_price": f"₹{999 + i * 100}",
+                    "rating": "4.3 out of 5 stars",
+                    "product_url": real_urls[i - 1],
+                }
+                for i in range(1, 6)
+            ],
+        )
+
+    bridge.dispatch_command = _dispatch  # type: ignore[method-assign]
+    try:
+        c = client.post(
+            "/api/tasks",
+            json={
+                "prompt": "Open Amazon, search for shoe, extract top 5 shoes and save to Excel shoe demo.xlsx",
+                "mode": "autonomous",
+                "browser_engine": "chrome_extension",
+            },
+        )
+        assert c.status_code == 201
+        r = client.post(f"/api/tasks/{c.json()['id']}/run")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "completed"
+        fake_browser.create_session.assert_not_called()
+        assert ("navigate", "https://www.amazon.in/s?k=shoe") in dispatched
+        assert (tmp_path / "shoe_demo.xlsx").is_file()
+    finally:
+        app.dependency_overrides.pop(get_task_orchestrator, None)
+
+
+def test_chrome_extension_amazon_captcha_stops_before_extract_and_excel(
+    client: TestClient,
+    tmp_path,
+) -> None:
+    from app.schemas.extension import ExtensionCommandResultRequest
+
+    bridge = ExtensionBridge()
+    pair = bridge.start_pairing()
+    bridge.complete_pairing(
+        pair["pairing_code"],
+        active_tab_url="https://www.amazon.in/",
+        active_tab_title="Robot Check",
+    )
+
+    fake_ai = MagicMock()
+    fake_ai.plan_task = AsyncMock(
+        return_value=TaskExecutionPlan(
+            task_objective="Search Amazon.in and save to Excel",
+            ordered_steps=[
+                PlannedStep(
+                    step_number=1,
+                    action_type="navigate",
+                    target_description="https://www.amazon.in",
+                    expected_outcome="Amazon.in loads",
+                    verification_criteria="Amazon.in loaded",
+                ),
+                PlannedStep(
+                    step_number=2,
+                    action_type="type",
+                    target_description="#twotabsearchtextbox",
+                    input_value="shoe",
+                    expected_outcome="Search for shoe",
+                    verification_criteria="Results loaded",
+                ),
+                PlannedStep(
+                    step_number=3,
+                    action_type="extract",
+                    target_description="div[data-component-type='s-search-result']",
+                    expected_outcome="5 shoes extracted",
+                    verification_criteria="5 shoes extracted",
+                ),
+                PlannedStep(
+                    step_number=4,
+                    action_type="excel_create",
+                    target_description=str(tmp_path / "should_not_exist.xlsx"),
+                    expected_outcome="Workbook created",
+                    verification_criteria="Workbook created",
+                ),
+            ],
+            verification_criteria=["5 shoes extracted and saved"],
+            provider="gemini",
+        )
+    )
+    orch = TaskOrchestrator(
+        ai_router=fake_ai,
+        browser_engine=MagicMock(),
+        extension_bridge=bridge,
+    )
+    app.dependency_overrides[get_task_orchestrator] = lambda: orch
+
+    dispatched: list[str] = []
+
+    async def _dispatch(**kwargs):
+        dispatched.append(kwargs["action"])
+        if kwargs["action"] == "navigate":
+            return ExtensionCommandResultRequest(
+                status="completed",
+                current_url="https://www.amazon.in/",
+                page_title="Amazon.in",
+            )
+        return ExtensionCommandResultRequest(
+            status="blocked",
+            current_url="https://www.amazon.in/errors/validateCaptcha",
+            page_title="Robot Check",
+            error_message="CAPTCHA or anti-bot verification detected on page.",
+        )
+
+    bridge.dispatch_command = _dispatch  # type: ignore[method-assign]
+    try:
+        c = client.post(
+            "/api/tasks",
+            json={
+                "prompt": "Open Amazon, search for shoe, extract top 5 and save to Excel",
+                "mode": "autonomous",
+                "browser_engine": "chrome_extension",
+            },
+        )
+        assert c.status_code == 201
+        r = client.post(f"/api/tasks/{c.json()['id']}/run")
+        assert r.status_code == 200
+        body = r.json()
+        assert body["status"] == "failed"
+        assert "CAPTCHA" in (body["errorMessage"] or "")
+        assert dispatched == ["navigate", "type"]
+        assert not (tmp_path / "should_not_exist.xlsx").exists()
+    finally:
+        app.dependency_overrides.pop(get_task_orchestrator, None)
+
+
+def test_extension_bridge_emits_finished_task_ids_on_next_poll(client: TestClient) -> None:
+    from app.api.routes.extension import get_extension_bridge
+
+    bridge = ExtensionBridge()
+    app.dependency_overrides[get_extension_bridge] = lambda: bridge
+    try:
+        pair = bridge.start_pairing()
+        token = bridge.complete_pairing(
+            pair["pairing_code"],
+            active_tab_url="https://www.amazon.in/",
+            active_tab_title="Amazon.in",
+        )["extension_token"]
+
+        bridge.mark_task_finished("task-pin-cleanup-1")
+        resp1 = client.get("/api/extension/commands/next", headers={"X-Extension-Token": token})
+        assert resp1.status_code == 200
+        assert resp1.json()["finishedTaskIds"] == ["task-pin-cleanup-1"]
+
+        resp2 = client.get("/api/extension/commands/next", headers={"X-Extension-Token": token})
+        assert resp2.status_code == 200
+        assert resp2.json()["finishedTaskIds"] == []
+    finally:
+        app.dependency_overrides.pop(get_extension_bridge, None)

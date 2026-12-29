@@ -3,6 +3,7 @@ node_modules/
 frontend/node_modules/
 backend/.venv/
 .venv/
+*venv*/
 __pycache__/
 *.py[cod]
 *$py.class
@@ -21,6 +22,8 @@ frontend/.env
 frontend/.env.local
 .gmail_tokens.json
 backend/.gmail_tokens.json
+.auth_dev_secret
+backend/.auth_dev_secret
 backend/workspace_documents/
 
 # Database Files
@@ -39,5 +42,11 @@ Thumbs.db
 # Generated Excel files
 backend/workspace_excel/
 
+# Saved failure diagnostics
+backend/workspace_diagnostics/
+
 # Generated test reports
 backend/tests/*_report.json
+
+# Experimental / PoC code
+experimental/

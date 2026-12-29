@@ -66,6 +66,7 @@ class ExtensionCommandPayload(CamelModel):
 class ExtensionNextCommandResponse(CamelModel):
     has_command: bool
     command: Optional[ExtensionCommandPayload] = None
+    finished_task_ids: List[str] = Field(default_factory=list)
 
 
 class ExtensionCommandResultRequest(BaseModel):
@@ -78,4 +79,5 @@ class ExtensionCommandResultRequest(BaseModel):
     error_message: Optional[str] = Field(default=None, max_length=2000)
     login_reason: Optional[str] = Field(default=None, max_length=1000)
     authenticated: Optional[bool] = None
+    diagnostics: Optional[Dict[str, Any]] = None
     note: Optional[str] = Field(default=None, max_length=1000)

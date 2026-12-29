@@ -185,6 +185,102 @@ def test_router_supports_fallback_without_fabricating_on_total_failure() -> None
         asyncio.run(router_fail.plan_task("Verify pricing page"))
 
 
+def test_plan_schema_normalizes_empty_and_whitespace_target_descriptions() -> None:
+    payload = {
+        "task_objective": "Wait, scroll, extract, and verify page content.",
+        "ordered_steps": [
+            {
+                "step_number": 1,
+                "action_type": "navigate",
+                "target_description": "https://example.com",
+                "expected_outcome": "Page loads.",
+                "verification_criteria": "URL is example.com.",
+            },
+            {
+                "step_number": 2,
+                "action_type": "wait",
+                "target_description": "",
+                "input_value": "2000ms",
+                "expected_outcome": "Wait completes.",
+                "verification_criteria": "Page settled.",
+            },
+            {
+                "step_number": 3,
+                "action_type": "scroll",
+                "target_description": "   ",
+                "expected_outcome": "Page scrolled.",
+                "verification_criteria": "Scroll position changed.",
+            },
+            {
+                "step_number": 4,
+                "action_type": "extract",
+                "target_description": "",
+                "expected_outcome": "Content extracted.",
+                "verification_criteria": "Records returned.",
+            },
+            {
+                "step_number": 5,
+                "action_type": "verify",
+                "target_description": "\t  \n",
+                "expected_outcome": "Content verified.",
+                "verification_criteria": "Expected elements present.",
+            },
+        ],
+        "verification_criteria": ["All steps completed"],
+    }
+    plan = TaskExecutionPlan.model_validate(payload)
+    assert plan.ordered_steps[1].target_description == "2000ms"
+    assert plan.ordered_steps[2].target_description == "page"
+    assert plan.ordered_steps[3].target_description == "body"
+    assert plan.ordered_steps[4].target_description == "page content"
+
+
+def test_plan_schema_rejects_empty_target_description_for_navigate() -> None:
+    bad = _valid_plan_dict()
+    bad["ordered_steps"][0]["target_description"] = "   "
+    with pytest.raises(ValidationError):
+        TaskExecutionPlan.model_validate(bad)
+
+
+def test_plan_schema_rejects_completely_empty_step() -> None:
+    bad = _valid_plan_dict()
+    bad["ordered_steps"][1] = {
+        "step_number": 2,
+        "action_type": "click",
+        "target_description": "",
+        "expected_outcome": "",
+        "verification_criteria": "",
+    }
+    with pytest.raises(ValidationError):
+        TaskExecutionPlan.model_validate(bad)
+
+
+def test_gemini_provider_normalizes_empty_wait_target_description() -> None:
+    payload = _valid_plan_dict()
+    payload["ordered_steps"].append(
+        {
+            "step_number": 3,
+            "action_type": "wait",
+            "target_description": "",
+            "input_value": "1500ms",
+            "expected_outcome": "Wait completes.",
+            "verification_criteria": "DOM ready.",
+        }
+    )
+
+    async def handler(**_kwargs):
+        return SimpleNamespace(text=json.dumps(payload))
+
+    provider = GeminiProvider(
+        api_key="test-key",
+        model="gemini-2.5-flash",
+        client=_StubClient(handler),
+    )
+    plan = asyncio.run(provider.generate_plan("Open pricing page and wait"))
+    assert len(plan.ordered_steps) == 3
+    assert plan.ordered_steps[2].target_description == "1500ms"
+
+
 @pytest.mark.skipif(
     not get_settings().gemini_api_key.strip(),
     reason="GEMINI_API_KEY not configured in environment/.env",

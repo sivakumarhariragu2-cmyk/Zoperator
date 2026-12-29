@@ -15,7 +15,11 @@
 
     <div class="field">
       <label for="backend-url">Backend URL</label>
-      <input id="backend-url" type="text" placeholder="http://127.0.0.1:8000" />
+      <div class="row">
+        <input id="backend-url" type="url" placeholder="https://zoperator-backend.onrender.com" />
+        <button id="save-url-btn" class="btn-primary" type="button">Save</button>
+      </div>
+      <div id="backend-health" class="label"></div>
     </div>
 
     <div class="card">

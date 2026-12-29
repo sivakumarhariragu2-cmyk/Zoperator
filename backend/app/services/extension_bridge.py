@@ -89,6 +89,7 @@ class ExtensionBridge:
         self._command_loops: Dict[str, asyncio.AbstractEventLoop] = {}
         self._command_owners: Dict[str, str] = {}
         self._delivered_commands: set[str] = set()
+        self._finished_tasks_by_ext: Dict[str, List[str]] = {}
 
     def start_pairing(self, user_id: Optional[str] = None) -> Dict[str, Any]:
         now = datetime.now(timezone.utc)
@@ -294,6 +295,19 @@ class ExtensionBridge:
                 )
                 return cmd
             return None
+
+    def mark_task_finished(self, task_id: str, user_id: Optional[str] = None) -> None:
+        ext = self.get_active_extension(user_id=user_id)
+        if ext is None:
+            return
+        with self._lock:
+            bucket = self._finished_tasks_by_ext.setdefault(ext.extension_id, [])
+            if task_id not in bucket:
+                bucket.append(task_id)
+
+    def pop_finished_tasks(self, extension_id: str) -> List[str]:
+        with self._lock:
+            return list(self._finished_tasks_by_ext.pop(extension_id, []))
 
     def submit_command_result(
         self,

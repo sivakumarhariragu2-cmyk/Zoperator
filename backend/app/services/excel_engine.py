@@ -581,6 +581,13 @@ class ExcelAutomationEngine:
             )
         return session
 
+    @staticmethod
+    def _sanitize_excel_cell_value(val: Any) -> Any:
+        """Prevent literal '#N/A' strings from producing Excel error cells."""
+        if isinstance(val, str) and val.strip().upper() == "#N/A":
+            return "N/A"
+        return val
+
     def write_cells(
         self,
         session_id: str,
@@ -592,13 +599,21 @@ class ExcelAutomationEngine:
         session = self._get_session(session_id)
         target_sheet, target = self._parse_sheet_and_range(cell_or_range, sheet_name)
 
+        if isinstance(values, list):
+            sanitized_values: Any = [
+                [self._sanitize_excel_cell_value(c) for c in (row if isinstance(row, (list, tuple)) else [row])]
+                for row in values
+            ]
+        else:
+            sanitized_values = self._sanitize_excel_cell_value(values)
+
         if not session.is_com:
             from openpyxl.utils.cell import range_boundaries
 
             ws = self._openpyxl_select_sheet(session.workbook, target_sheet)
             min_col, min_row, max_col, max_row = range_boundaries(target)
-            if isinstance(values, list):
-                for r_offset, row in enumerate(values):
+            if isinstance(sanitized_values, list):
+                for r_offset, row in enumerate(sanitized_values):
                     row_vals = row if isinstance(row, (list, tuple)) else [row]
                     for c_offset, val in enumerate(row_vals):
                         r_idx = min_row + r_offset
@@ -606,27 +621,27 @@ class ExcelAutomationEngine:
                         if r_idx <= max_row and c_idx <= max_col:
                             ws.cell(row=r_idx, column=c_idx, value=val)
             else:
-                ws.cell(row=min_row, column=min_col, value=values)
+                ws.cell(row=min_row, column=min_col, value=sanitized_values)
             return {
                 "session_id": session_id,
                 "sheet": ws.title,
                 "range": target,
-                "written": values,
+                "written": sanitized_values,
             }
 
         def _op() -> Dict[str, Any]:
             ws = self._select_sheet(session.workbook, target_sheet)
             rng = ws.Range(target)
-            if isinstance(values, list):
+            if isinstance(sanitized_values, list):
                 com_values = tuple(
                     tuple(row) if isinstance(row, (list, tuple)) else (row,)
-                    for row in values
+                    for row in sanitized_values
                 )
                 rng.Value = com_values
                 readback = rng.Value
                 has_non_none = any(
                     cell is not None
-                    for row in (values if isinstance(values, list) else [[values]])
+                    for row in (sanitized_values if isinstance(sanitized_values, list) else [[sanitized_values]])
                     for cell in (row if isinstance(row, (list, tuple)) else [row])
                 )
                 if has_non_none:

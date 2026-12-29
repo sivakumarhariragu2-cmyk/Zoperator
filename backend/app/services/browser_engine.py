@@ -66,6 +66,56 @@ SENSITIVE_ACTION_PATTERNS = (
 _SENSITIVE_RE = re.compile("|".join(SENSITIVE_ACTION_PATTERNS), re.IGNORECASE)
 
 
+def _is_amazon_domain(url: str) -> bool:
+    """Return True for Amazon regional domains (amazon.in, amazon.com, amazon.co.uk, etc.)."""
+    host = (urlparse(url or "").netloc or "").lower().split(":", 1)[0]
+    if not host:
+        return False
+    return host == "amazon.com" or host.startswith("amazon.") or ".amazon." in host
+
+
+def _is_amazon_search_target(target_description: str, expected_outcome: str = "") -> bool:
+    """Return True when a step targets Amazon's search box."""
+    hay = f"{target_description} {expected_outcome}".lower()
+    return any(
+        token in hay
+        for token in (
+            "twotabsearchtextbox",
+            "field-keywords",
+            "nav-search-keywords",
+            "search",
+        )
+    )
+
+
+def _is_amazon_submit_target(target_description: str, expected_outcome: str = "") -> bool:
+    """Return True when a click step targets Amazon's search submit button."""
+    hay = f"{target_description} {expected_outcome}".lower()
+    return any(
+        token in hay
+        for token in (
+            "nav-search-submit-button",
+            "nav-search-submit",
+            "submit",
+            "search",
+            "go",
+        )
+    )
+
+
+def _query_tokens_match_amazon_results(query: str, current_url: str, page_text: str) -> bool:
+    """Verify that loaded Amazon search results or URL correspond to the requested query."""
+    tokens = [t.lower() for t in re.findall(r"[a-z0-9]+", query or "") if len(t) >= 2]
+    if not tokens:
+        return True
+    url_low = (current_url or "").lower()
+    text_low = (page_text or "").lower()
+    combined = f"{url_low} {text_low}"
+    matched = sum(1 for tok in tokens if tok in combined)
+    required = 1 if len(tokens) == 1 else max(1, (len(tokens) + 1) // 2)
+    return matched >= required
+
+
 def requires_human_approval(step: PlannedStep) -> Optional[str]:
     """
     Return a human-readable reason if a planned step touches sensitive operations
@@ -1189,6 +1239,178 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
 
         raise BrowserActionError(f"Element not found for target: '{candidate}'{diag_summary}")
 
+    async def _capture_amazon_failure_diagnostics(
+        self,
+        page: Page,
+        *,
+        stage: str,
+        timings_ms: Dict[str, Any],
+        task_id: Optional[str] = None,
+    ) -> Dict[str, str]:
+        """Capture and save redacted Playwright diagnostics on search/action failure."""
+        from app.services.diagnostics import save_failure_diagnostics
+
+        url = page.url or ""
+        title = ""
+        ready_state = ""
+        total_cards = 0
+        visible_cards = 0
+        html: Optional[str] = None
+        screenshot_bytes: Optional[bytes] = None
+        try:
+            title = await page.title()
+        except Exception:
+            pass
+        try:
+            counts = await page.evaluate(
+                """() => {
+                    const cards = Array.from(document.querySelectorAll("div[data-component-type='s-search-result'], .s-main-slot .s-result-item"));
+                    const vis = cards.filter(el => {
+                        const st = window.getComputedStyle(el);
+                        const r = el.getBoundingClientRect();
+                        return st.display !== 'none' && st.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+                    });
+                    return { readyState: document.readyState || '', total: cards.length, visible: vis.length };
+                }"""
+            )
+            if isinstance(counts, dict):
+                ready_state = str(counts.get("readyState") or "")
+                total_cards = int(counts.get("total") or 0)
+                visible_cards = int(counts.get("visible") or 0)
+        except Exception:
+            pass
+        try:
+            html = await page.content()
+        except Exception:
+            pass
+        try:
+            screenshot_bytes = await page.screenshot(full_page=False)
+        except Exception:
+            pass
+
+        return save_failure_diagnostics(
+            engine="playwright",
+            stage=stage,
+            task_id=task_id,
+            url=url,
+            title=title,
+            ready_state=ready_state,
+            total_cards=total_cards,
+            visible_cards=visible_cards,
+            html=html,
+            screenshot_bytes=screenshot_bytes,
+            timings_ms=timings_ms,
+        )
+
+    async def _submit_and_verify_amazon_search(
+        self,
+        page: Page,
+        search_locator: Locator,
+        query: str,
+        recovery_notes: List[str],
+        timings_ms: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Submit an Amazon search via button or Enter, wait for results, and verify query match."""
+        timings = timings_ms if timings_ms is not None else {}
+        t_sub = time.perf_counter()
+        submitted = False
+        submit_candidates = [
+            page.locator("input#nav-search-submit-button"),
+            page.locator("#nav-search-submit-button"),
+            page.locator("input[type='submit'][value='Go']"),
+            page.get_by_role("button", name="Go"),
+        ]
+        for btn in submit_candidates:
+            try:
+                first_btn = btn.first
+                if await first_btn.count() > 0 and await first_btn.is_visible() and await first_btn.is_enabled():
+                    await first_btn.click(timeout=self.action_timeout_ms, no_wait_after=True)
+                    submitted = True
+                    break
+            except PlaywrightError:
+                continue
+
+        if not submitted:
+            await search_locator.press("Enter", no_wait_after=True)
+        timings["submission_ms"] = int((time.perf_counter() - t_sub) * 1000)
+
+        t_nav = time.perf_counter()
+        try:
+            await page.wait_for_url("**/s?**", timeout=self.navigation_timeout_ms)
+        except PlaywrightTimeoutError:
+            pass
+        timings["navigation_wait_ms"] = int((time.perf_counter() - t_nav) * 1000)
+
+        t_dom = time.perf_counter()
+        try:
+            await page.wait_for_load_state(
+                "domcontentloaded", timeout=min(self.navigation_timeout_ms, 8000)
+            )
+        except PlaywrightTimeoutError:
+            pass
+        timings["post_submit_dom_ms"] = int((time.perf_counter() - t_dom) * 1000)
+
+        captcha_reason = await detect_captcha_or_antibot(page)
+        if captcha_reason:
+            diag = await self._capture_amazon_failure_diagnostics(
+                page, stage="amazon_captcha_after_submit", timings_ms=timings
+            )
+            recovery_notes.append(f"timings_ms={timings}; diagnostics={diag.get('jsonPath', '')}")
+            raise BrowserActionError(
+                f"{captcha_reason}; stopped safely without attempting bypass."
+            )
+
+        t_res = time.perf_counter()
+        result_selectors = [
+            "div[data-component-type='s-search-result']",
+            ".s-main-slot .s-result-item",
+            "#search .s-main-slot",
+        ]
+        visible_result = False
+        results_text = ""
+        for sel in result_selectors:
+            try:
+                loc = page.locator(sel).first
+                await loc.wait_for(state="visible", timeout=min(self.navigation_timeout_ms, 8000))
+                if await loc.is_visible():
+                    visible_result = True
+                    results_text = (await loc.inner_text() or "").strip()
+                    break
+            except (PlaywrightTimeoutError, PlaywrightError):
+                continue
+        timings["result_detection_ms"] = int((time.perf_counter() - t_res) * 1000)
+
+        if not visible_result:
+            t_fail = time.perf_counter()
+            diag = await self._capture_amazon_failure_diagnostics(
+                page, stage="amazon_results_not_visible", timings_ms=timings
+            )
+            timings["failure_handling_ms"] = int((time.perf_counter() - t_fail) * 1000)
+            logger.warning(
+                "Amazon search results not visible for '%s' url=%s timings_ms=%s diagnostics=%s",
+                query,
+                page.url,
+                timings,
+                diag.get("jsonPath"),
+            )
+            raise BrowserActionError(
+                f"Amazon search results did not become visible for query '{query}' "
+                f"(url={page.url}, timings_ms={timings}, diag={diag.get('jsonPath', 'n/a')})."
+            )
+
+        if not _query_tokens_match_amazon_results(query, page.url or "", results_text):
+            diag = await self._capture_amazon_failure_diagnostics(
+                page, stage="amazon_results_mismatch", timings_ms=timings
+            )
+            raise BrowserActionError(
+                f"Amazon search results at '{page.url}' did not correspond to query '{query}' "
+                f"(diag={diag.get('jsonPath', 'n/a')})."
+            )
+
+        recovery_notes.append(
+            f"Amazon search submitted and verified visible results for '{query}' (timings_ms={timings})."
+        )
+
     async def _is_locator_unblocked(self, page: Page, locator: Locator) -> bool:
         """Verify that the target locator's center point is not covered by an unrelated overlay."""
         try:
@@ -1593,6 +1815,23 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                                 await page.wait_for_url("**/search**", timeout=self.navigation_timeout_ms)
                             except PlaywrightTimeoutError:
                                 pass
+                elif (
+                    _is_amazon_domain(page.url or "")
+                    and "/s?" in (page.url or "").lower()
+                    and _is_amazon_submit_target(step.target_description, step.expected_outcome)
+                ):
+                    # Search was already submitted and results page is active
+                    results_loc = page.locator(
+                        "div[data-component-type='s-search-result'], .s-main-slot, #search"
+                    ).first
+                    if await results_loc.count() > 0 and await results_loc.is_visible():
+                        recovery_notes.append(
+                            f"Amazon search results already loaded at '{page.url}'; skipped redundant submit click."
+                        )
+                    else:
+                        raise BrowserActionError(
+                            f"Amazon search results did not become visible at '{page.url}'."
+                        )
                 else:
                     async def _do_click(loc: Locator) -> None:
                         before_pages = len(page.context.pages)
@@ -1689,8 +1928,36 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                     except Exception:
                         pass
 
+                is_amazon_search = (
+                    _is_amazon_domain(page.url or "")
+                    and _is_amazon_search_target(step.target_description, step.expected_outcome)
+                )
+                amz_timings: Dict[str, Any] = {}
+                if is_amazon_search:
+                    t_pre = time.perf_counter()
+                    try:
+                        await page.wait_for_load_state(
+                            "domcontentloaded",
+                            timeout=min(self.navigation_timeout_ms, 10000),
+                        )
+                    except PlaywrightTimeoutError:
+                        pass
+                    amz_timings["pre_input_dom_ms"] = int((time.perf_counter() - t_pre) * 1000)
+                    captcha_reason = await detect_captcha_or_antibot(page)
+                    if captcha_reason:
+                        await self._capture_amazon_failure_diagnostics(
+                            page, stage="amazon_captcha_before_input", timings_ms=amz_timings
+                        )
+                        raise BrowserActionError(
+                            f"{captcha_reason}; stopped safely without attempting bypass."
+                        )
+
                 async def _do_type(loc: Locator) -> None:
+                    t_inp = time.perf_counter()
+                    await loc.wait_for(state="visible", timeout=self.action_timeout_ms)
                     await loc.fill(value, timeout=self.action_timeout_ms)
+                    if is_amazon_search:
+                        amz_timings["input_ms"] = int((time.perf_counter() - t_inp) * 1000)
                     if (
                         "bing.com" in (page.url or "").lower()
                         and "/search" not in (page.url or "").lower()
@@ -1705,6 +1972,10 @@ class PlaywrightBrowserEngine(BrowserEngineAdapter):
                             await page.wait_for_url("**/search**", timeout=self.navigation_timeout_ms)
                         except PlaywrightTimeoutError:
                             pass
+                    elif is_amazon_search:
+                        await self._submit_and_verify_amazon_search(
+                            page, loc, value, recovery_notes, timings_ms=amz_timings
+                        )
 
                 await self._perform_with_retry(
                     page,

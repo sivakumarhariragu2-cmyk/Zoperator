@@ -29,6 +29,8 @@ import type {
   TaskLogsResponse,
   TaskReplayResult,
   TaskRun,
+  VoiceStatusResponse,
+  VoiceTranscribeResponse,
   WorkflowCreateInput,
   WorkflowRunHistoryResponse,
   WorkflowRunInput,
@@ -815,6 +817,76 @@ export class ZOperatorApiClient {
     await this.request<void>(`/api/generated-files/${encodeURIComponent(fileId)}`, {
       method: 'DELETE',
     });
+  }
+
+  // Z-Voice AI Speech Recognition APIs
+  public async getVoiceStatus(): Promise<VoiceStatusResponse> {
+    return this.request<VoiceStatusResponse>('/api/voice/status');
+  }
+
+  public async transcribeVoice(
+    audioBlob: Blob,
+    language: string = 'ta-en',
+    provider?: string
+  ): Promise<VoiceTranscribeResponse> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), 45000);
+    try {
+      const formData = new FormData();
+      const ext = audioBlob.type.includes('wav')
+        ? 'wav'
+        : audioBlob.type.includes('mp4')
+        ? 'm4a'
+        : audioBlob.type.includes('ogg')
+        ? 'ogg'
+        : 'webm';
+      formData.append('audio', audioBlob, `zvoice_recording.${ext}`);
+      formData.append('language', language);
+      if (provider && provider !== 'auto') {
+        formData.append('provider', provider);
+      }
+
+      const headers = new Headers();
+      const token = this.getAuthToken();
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
+
+      const response = await fetch(`${this.baseUrl}/api/voice/transcribe`, {
+        method: 'POST',
+        headers,
+        body: formData,
+        signal: controller.signal,
+      });
+
+      if (!response.ok) {
+        let detail = '';
+        try {
+          const errJson = (await response.json()) as { detail?: string };
+          detail = errJson.detail || '';
+        } catch {
+          detail = await response.text().catch(() => '');
+        }
+        throw new ApiError(
+          detail || `Voice transcription failed (${response.status})`,
+          response.status,
+          detail
+        );
+      }
+
+      return (await response.json()) as VoiceTranscribeResponse;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') {
+        throw new ApiError(
+          'Voice transcription timed out after 45s. Please try again.',
+          504,
+          'Timeout'
+        );
+      }
+      throw err;
+    } finally {
+      window.clearTimeout(timer);
+    }
   }
 
   public connectTaskStream(

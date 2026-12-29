@@ -47,7 +47,8 @@ Rules:
 - CRITICAL `target_description` format rules:
   * For browser `navigate`: `target_description` MUST be the exact full URL (e.g., "https://example.com"), NEVER "Browser address bar" or prose. NEVER invent or guess placeholder URLs (such as `https://forms.gle/sample-form-link`, `example.com/form`, or `your-form-url`). Preserve any user-provided URL verbatim.
   * For Google Forms: do NOT assume every form contains text, radio, checkbox, and dropdown fields; inspect the actual form DOM first and never submit without human approval.
-  * For browser `click`, `type`, `extract`, `verify`: `target_description` MUST be a valid CSS selector (e.g., "h1", "#submit-btn") or exact visible button/link text, NEVER a descriptive sentence or an invented variable name like "extracted_titles".
+  * For browser `click`, `type`, `extract`, `verify`: `target_description` MUST be a non-empty valid CSS selector (e.g., "h1", "#submit-btn") or exact visible button/link text, NEVER an empty string, a descriptive sentence, or an invented variable name like "extracted_titles".
+  * For browser `wait` and `scroll`: `target_description` MUST NEVER be empty (e.g. use "1500ms" or a selector for `wait`, and "page" for `scroll`).
   * Use a SINGLE `extract` step to capture paired fields (e.g. title, price, URL) from repeated items — do NOT emit duplicate `extract` steps with the same selector.
   * For Excel actions: put the sheet/cell/range/workbook target in `target_description` (e.g., "Internship Tracker", "A1:D1", "A2:D4", "Internship_Tracker.xlsx") and values/format/file path in `input_value`."""
 

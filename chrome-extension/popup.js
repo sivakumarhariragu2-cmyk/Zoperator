@@ -1,5 +1,9 @@
+const DEFAULT_BACKEND_URL = "https://zoperator-backend.onrender.com";
+
 const statusBadge = document.getElementById("status-badge");
 const backendUrlInput = document.getElementById("backend-url");
+const saveUrlBtn = document.getElementById("save-url-btn");
+const backendHealthEl = document.getElementById("backend-health");
 const tabTitleEl = document.getElementById("tab-title");
 const tabUrlEl = document.getElementById("tab-url");
 const pairSection = document.getElementById("pair-section");
@@ -18,7 +22,7 @@ function renderState(res) {
   }
 
   const { config, tab } = res;
-  backendUrlInput.value = config.backendUrl || "http://127.0.0.1:8000";
+  backendUrlInput.value = config.backendUrl || DEFAULT_BACKEND_URL;
   tabTitleEl.textContent = (tab && tab.title) || "No active tab";
   tabUrlEl.textContent = (tab && tab.url) || "—";
 
@@ -47,6 +51,47 @@ function renderState(res) {
 function refresh() {
   chrome.runtime.sendMessage({ type: "ZOP_STATUS" }, renderState);
 }
+
+saveUrlBtn.addEventListener("click", () => {
+  const rawUrl = (backendUrlInput.value || "").trim();
+  let parsed;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    errorBox.textContent = "Enter a valid http:// or https:// Backend URL.";
+    errorBox.classList.remove("hidden");
+    return;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    errorBox.textContent = "Backend URL must start with http:// or https://.";
+    errorBox.classList.remove("hidden");
+    return;
+  }
+
+  saveUrlBtn.disabled = true;
+  backendHealthEl.textContent = "Saving & checking backend...";
+  chrome.runtime.sendMessage(
+    {
+      type: "ZOP_SAVE_BACKEND_URL",
+      backendUrl: rawUrl,
+    },
+    (res) => {
+      saveUrlBtn.disabled = false;
+      if (!res || !res.ok) {
+        backendHealthEl.textContent = "";
+        errorBox.textContent = (res && res.error) || "Failed to save Backend URL.";
+        errorBox.classList.remove("hidden");
+        return;
+      }
+      errorBox.classList.add("hidden");
+      backendUrlInput.value = res.config.backendUrl;
+      backendHealthEl.textContent = res.backendReachable
+        ? "Saved · Backend online"
+        : `Saved · Backend unreachable (${res.healthError || "offline"})`;
+      refresh();
+    }
+  );
+});
 
 pairBtn.addEventListener("click", () => {
   const code = (pairingCodeInput.value || "").trim().toUpperCase();

@@ -32,6 +32,8 @@ from app.services.browser_engine import (
     BrowserTimeoutError,
     PlaywrightBrowserEngine,
     StepExecutionResult,
+    _is_amazon_domain,
+    _is_amazon_search_target,
     requires_human_approval,
 )
 from app.services.browser_use_engine import (
@@ -44,7 +46,16 @@ from app.services.extension_bridge import (
     ExtensionError,
     get_extension_bridge,
 )
-from app.services.dom_intelligence import deduplicate_records, parse_requested_count
+from app.services.dom_intelligence import (
+    deduplicate_records,
+    is_promotional_or_banner_record,
+    normalize_rating_value,
+    normalize_review_count_value,
+    normalize_url_value,
+    parse_requested_count,
+    record_matches_search_query,
+    sanitize_missing_value,
+)
 from app.services.excel_engine import (
     ALLOWED_EXCEL_EXTENSIONS,
     ExcelAutomationEngine,
@@ -210,6 +221,102 @@ def sanitize_cross_website_plan(
         model=plan.model,
     )
     return sanitized_plan, disallowed
+
+
+def _get_structured_records(structured: Any) -> List[Dict[str, Any]]:
+    """Safely read records from either a StructuredExtractionResult model/dataclass or a dict."""
+    if structured is None:
+        return []
+    if isinstance(structured, dict):
+        recs = structured.get("records")
+        return list(recs) if isinstance(recs, list) else []
+    recs = getattr(structured, "records", None)
+    return list(recs) if isinstance(recs, list) else []
+
+
+def _get_structured_requested_count(structured: Any) -> Optional[int]:
+    if structured is None:
+        return None
+    if isinstance(structured, dict):
+        val = structured.get("requested_count")
+        return int(val) if isinstance(val, int) else None
+    val = getattr(structured, "requested_count", None)
+    return int(val) if isinstance(val, int) else None
+
+
+def _get_structured_type(structured: Any) -> str:
+    if structured is None:
+        return "generic"
+    if isinstance(structured, dict):
+        return str(structured.get("type") or "generic")
+    return str(getattr(structured, "type", None) or "generic")
+
+
+def _dump_structured(
+    structured: Any,
+    generated_file_meta: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    """Serialize StructuredExtractionResult or dict while preserving generated_file metadata."""
+    if structured is None and generated_file_meta is None:
+        return None
+    if structured is None:
+        payload: Dict[str, Any] = {}
+    elif isinstance(structured, dict):
+        payload = dict(structured)
+    elif hasattr(structured, "model_dump"):
+        payload = structured.model_dump(mode="json")
+    else:
+        payload = {
+            "type": _get_structured_type(structured),
+            "records": _get_structured_records(structured),
+            "total_extracted": len(_get_structured_records(structured)),
+            "requested_count": _get_structured_requested_count(structured),
+            "warnings": list(getattr(structured, "warnings", []) or []),
+        }
+    if generated_file_meta is not None:
+        payload["generated_file"] = dict(generated_file_meta)
+    return payload
+
+
+def _map_record_value_for_header(rec: Dict[str, Any], header: str) -> Any:
+    """Map an extracted record field to its matching Excel column header without type confusion."""
+    h = (header or "").strip().lower()
+    if any(k in h for k in ("url", "link", "href", "website")):
+        url_val = normalize_url_value(rec.get("url") or rec.get("product_url") or rec.get("website"))
+        return url_val or "N/A"
+    if any(k in h for k in ("rating", "star", "score")):
+        rat_val = normalize_rating_value(rec.get("rating") or rec.get("stars"))
+        return rat_val or "N/A"
+    if any(k in h for k in ("review", "reviews", "review_count")):
+        rev_val = normalize_review_count_value(rec.get("review_count") or rec.get("reviews"))
+        return rev_val or "N/A"
+    if any(k in h for k in ("price", "cost", "amount", "mrp")):
+        raw_p = rec.get("mrp") if "mrp" in h else (rec.get("price") or rec.get("current_price") or rec.get("selling_price"))
+        if raw_p is None or (isinstance(raw_p, str) and raw_p.strip().lower().startswith(("http://", "https://"))):
+            return "N/A"
+        cur = str(rec.get("currency") or "").strip()
+        if isinstance(raw_p, (int, float)) and cur:
+            return f"{cur}{raw_p:g}"
+        return sanitize_missing_value(raw_p, "N/A")
+    if any(k in h for k in ("avail", "stock")):
+        return sanitize_missing_value(rec.get("availability"), "N/A")
+    if any(k in h for k in ("desc", "summary", "snippet")):
+        return sanitize_missing_value(rec.get("description") or rec.get("summary"), "N/A")
+    if any(k in h for k in ("title", "name", "product", "item", "company", "headline")):
+        return sanitize_missing_value(
+            rec.get("title") or rec.get("product_name") or rec.get("company_name") or rec.get("headline") or rec.get("name"),
+            "N/A",
+        )
+    return sanitize_missing_value(rec.get(header) or rec.get(h), "N/A")
+
+
+def _sanitize_excel_write_values(values: Any) -> Any:
+    """Ensure missing/#N/A placeholders are safely converted to 'N/A' before Excel write."""
+    if isinstance(values, list):
+        return [_sanitize_excel_write_values(row) for row in values]
+    if isinstance(values, str) and values.strip().upper() == "#N/A":
+        return "N/A"
+    return values
 
 
 def _is_excel_step(step: PlannedStep) -> bool:
@@ -526,11 +633,65 @@ class TaskOrchestrator:
         start_from_step: int = 1,
     ) -> Task:
         """
+        Execute a task end-to-end with guaranteed lifecycle finalization so tasks
+        never remain stuck in 'running' or leave verification assertions 'pending'.
+        """
+        started_perf = time.perf_counter()
+        try:
+            return await self._run_task_core(
+                db,
+                task,
+                approved_steps=approved_steps,
+                start_from_step=start_from_step,
+            )
+        except Exception as exc:
+            logger.exception("Unhandled task execution failure for %s: %s", getattr(task, "id", "?"), exc)
+            try:
+                task = self._reattach_task(db, task)
+                if task.status in ("running", "planning", "queued"):
+                    plan_obj = None
+                    if task.plan_json:
+                        try:
+                            plan_obj = TaskExecutionPlan.model_validate(task.plan_json)
+                        except Exception:
+                            plan_obj = None
+                    if task.session_id:
+                        await self._cleanup_session(db, task.session_id)
+                    return self._finalize_unhandled_failure(
+                        db,
+                        task,
+                        plan_obj,
+                        f"Task execution failed unexpectedly: {exc}",
+                        started_perf,
+                    )
+            except Exception as finalize_exc:
+                logger.error("Failed to finalize failed task state: %s", finalize_exc)
+            raise
+
+    async def _run_task_core(
+        self,
+        db: Session,
+        task: Task,
+        approved_steps: Optional[Set[int]] = None,
+        start_from_step: int = 1,
+    ) -> Task:
+        """
         Execute a task end-to-end: plan if needed, then execute steps sequentially
         in Playwright while enforcing human approval gates and failure stops.
         """
         if task.status == "cancelled":
             return task
+
+        selected_engine = (getattr(task, "browser_engine", "playwright") or "playwright").strip().lower()
+        self._add_log(
+            db,
+            task.id,
+            "INFO",
+            "orchestrator",
+            f"Selected browser engine '{selected_engine}' (start_from_step={start_from_step}, mode={task.mode}).",
+            {"browser_engine": selected_engine, "start_from_step": start_from_step, "mode": task.mode},
+        )
+        db.commit()
 
         if start_from_step == 1:
             from app.services.cross_website import (
@@ -584,10 +745,6 @@ class TaskOrchestrator:
                 (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension"
                 and not _is_gmail_task(task.prompt)
                 and not _is_form_task(task.prompt, task.target_url)
-                and not any(
-                    kw in (task.prompt or "").lower()
-                    for kw in ("excel", "spreadsheet", "workbook", ".xlsx")
-                )
             ):
                 return await self._run_chrome_extension_task(
                     db,
@@ -599,7 +756,6 @@ class TaskOrchestrator:
         if (
             start_from_step > 1
             and (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension"
-            and task.mode == "autonomous"
         ):
             return await self._run_chrome_extension_task(
                 db,
@@ -762,7 +918,14 @@ class TaskOrchestrator:
         extracted_items: List[Any] = list(task.extracted_data_json or []) if start_from_step > 1 else []
         merged_structured: Optional[StructuredExtractionResult] = (
             StructuredExtractionResult.model_validate(task.structured_results_json)
-            if start_from_step > 1 and task.structured_results_json
+            if start_from_step > 1 and task.structured_results_json and "records" in (task.structured_results_json or {})
+            else None
+        )
+        generated_file_meta: Optional[Dict[str, Any]] = (
+            dict(task.structured_results_json.get("generated_file"))
+            if start_from_step > 1
+            and isinstance(task.structured_results_json, dict)
+            and isinstance(task.structured_results_json.get("generated_file"), dict)
             else None
         )
         step_by_index = {s.step_index: s for s in task.steps}
@@ -803,8 +966,8 @@ class TaskOrchestrator:
                     task.pending_approval_step = planned_step.step_number
                     task.duration_ms = (task.duration_ms or 0) + elapsed
                     if merged_structured is not None:
-                        task.extracted_data_json = merged_structured.records
-                        task.structured_results_json = merged_structured.model_dump(mode="json")
+                        task.extracted_data_json = _get_structured_records(merged_structured)
+                        task.structured_results_json = _dump_structured(merged_structured, generated_file_meta)
                     else:
                         task.extracted_data_json = extracted_items
                     task.error_message = approval_reason
@@ -833,9 +996,7 @@ class TaskOrchestrator:
 
                             gen_file = persist_generated_excel(db, task, saved_path)
                             if gen_file is not None:
-                                if not isinstance(merged_structured, dict):
-                                    merged_structured = {}
-                                merged_structured["generated_file"] = {
+                                generated_file_meta = {
                                     "id": gen_file.id,
                                     "originalFilename": gen_file.original_filename,
                                     "fileType": gen_file.file_type,
@@ -843,7 +1004,9 @@ class TaskOrchestrator:
                                     "storageStatus": gen_file.storage_status,
                                     "createdAt": gen_file.created_at.isoformat(),
                                 }
-                                task.structured_results_json = dict(merged_structured)
+                                task.structured_results_json = _dump_structured(
+                                    merged_structured, generated_file_meta
+                                )
                                 if gen_file.storage_status == "stored_supabase":
                                     excel_note = (
                                         f"Saved workbook '{gen_file.original_filename}' "
@@ -903,8 +1066,8 @@ class TaskOrchestrator:
                     task.duration_ms = (task.duration_ms or 0) + elapsed
                     task.error_message = ver_note
                     if merged_structured is not None:
-                        task.extracted_data_json = merged_structured.records
-                        task.structured_results_json = merged_structured.model_dump(mode="json")
+                        task.extracted_data_json = _get_structured_records(merged_structured)
+                        task.structured_results_json = _dump_structured(merged_structured, generated_file_meta)
                     else:
                         task.extracted_data_json = extracted_items
                     task.verifications_json = self._build_verifications(
@@ -955,8 +1118,8 @@ class TaskOrchestrator:
                 task.duration_ms = (task.duration_ms or 0) + elapsed
                 task.error_message = exc.message
                 if merged_structured is not None:
-                    task.extracted_data_json = merged_structured.records
-                    task.structured_results_json = merged_structured.model_dump(mode="json")
+                    task.extracted_data_json = _get_structured_records(merged_structured)
+                    task.structured_results_json = _dump_structured(merged_structured, generated_file_meta)
                 else:
                     task.extracted_data_json = extracted_items
                 task.verifications_json = self._build_verifications(
@@ -993,7 +1156,7 @@ class TaskOrchestrator:
                 task.pending_approval_step = resume_step
                 task.duration_ms = (task.duration_ms or 0) + elapsed
                 base_structured = (
-                    merged_structured.model_dump(mode="json")
+                    _dump_structured(merged_structured, generated_file_meta)
                     if merged_structured is not None
                     else dict(task.structured_results_json or {})
                 )
@@ -1004,7 +1167,7 @@ class TaskOrchestrator:
                 }
                 task.structured_results_json = base_structured
                 if merged_structured is not None:
-                    task.extracted_data_json = merged_structured.records
+                    task.extracted_data_json = _get_structured_records(merged_structured)
                 else:
                     task.extracted_data_json = extracted_items
                 task.error_message = step_result.approval_reason
@@ -1029,8 +1192,8 @@ class TaskOrchestrator:
                 task.pending_approval_step = planned_step.step_number
                 task.duration_ms = (task.duration_ms or 0) + elapsed
                 if merged_structured is not None:
-                    task.extracted_data_json = merged_structured.records
-                    task.structured_results_json = merged_structured.model_dump(mode="json")
+                    task.extracted_data_json = _get_structured_records(merged_structured)
+                    task.structured_results_json = _dump_structured(merged_structured, generated_file_meta)
                 else:
                     task.extracted_data_json = extracted_items
                 task.error_message = step_result.approval_reason
@@ -1137,6 +1300,24 @@ class TaskOrchestrator:
         # Close COM session before independent openpyxl verification on disk
         self._cleanup_excel_session(task.id)
 
+        # Ensure any saved workbook on disk is registered in Generated Files even if verification fails later
+        if saved_excel_path is not None and saved_excel_path.is_file() and saved_excel_path.stat().st_size > 0:
+            try:
+                from app.services.generated_files import persist_generated_excel
+
+                gen_file = persist_generated_excel(db, task, saved_excel_path)
+                if gen_file is not None:
+                    generated_file_meta = {
+                        "id": gen_file.id,
+                        "originalFilename": gen_file.original_filename,
+                        "fileType": gen_file.file_type,
+                        "sizeBytes": gen_file.size_bytes,
+                        "storageStatus": gen_file.storage_status,
+                        "createdAt": gen_file.created_at.isoformat(),
+                    }
+            except Exception as reg_exc:
+                logger.warning("Generated file registration at finalization skipped: %s", reg_exc)
+
         excel_ver_ok = True
         excel_ver_error: Optional[str] = None
         excel_ver_check: Optional[Dict[str, Any]] = None
@@ -1183,31 +1364,35 @@ class TaskOrchestrator:
                         "timestamp": datetime.now(timezone.utc).isoformat(),
                     }
                     if ver_res.verified:
-                        summary_record: Dict[str, Any] = {
-                            "workbook_path": ver_res.file_path,
-                            "sheet": ver_res.sheet_name,
-                            "verified_cells_count": ver_res.checked_cells,
-                            **ver_res.actual_values,
-                        }
-                        extracted_items = [summary_record]
-                        merged_structured = StructuredExtractionResult(
-                            type="table",
-                            records=[summary_record],
-                            total_extracted=1,
-                            requested_count=1,
-                            warnings=[],
-                        )
-                        task.target_url = ver_res.file_path
+                        if merged_structured is None:
+                            summary_record: Dict[str, Any] = {
+                                "workbook_path": ver_res.file_path,
+                                "sheet": ver_res.sheet_name,
+                                "verified_cells_count": ver_res.checked_cells,
+                                **ver_res.actual_values,
+                            }
+                            extracted_items = [summary_record]
+                            merged_structured = StructuredExtractionResult(
+                                type="table",
+                                records=[summary_record],
+                                total_extracted=1,
+                                requested_count=1,
+                                warnings=[],
+                            )
+                            task.target_url = ver_res.file_path
                 except ExcelEngineError as exc:
                     excel_ver_ok = False
                     excel_ver_error = exc.message
 
         if merged_structured is not None:
-            self._finalize_requested_metadata_fields(task.prompt, merged_structured.records)
-            task.extracted_data_json = merged_structured.records
-            task.structured_results_json = merged_structured.model_dump(mode="json")
+            recs = _get_structured_records(merged_structured)
+            self._finalize_requested_metadata_fields(task.prompt, recs)
+            task.extracted_data_json = recs
+            task.structured_results_json = _dump_structured(merged_structured, generated_file_meta)
         else:
             task.extracted_data_json = extracted_items
+            if generated_file_meta is not None:
+                task.structured_results_json = _dump_structured(None, generated_file_meta)
 
         has_extract_step = any(s.action_type == "extract" for s in plan.ordered_steps)
         ver_passed, ver_list, failure_reason = self._verify_execution_and_extraction(
@@ -1240,6 +1425,49 @@ class TaskOrchestrator:
             )
 
         await self._cleanup_session(db, session_id)
+        db.commit()
+        db.refresh(task)
+        return task
+
+    def _finalize_unhandled_failure(
+        self,
+        db: Session,
+        task: Task,
+        plan: Optional[TaskExecutionPlan],
+        error_message: str,
+        started_perf: float,
+    ) -> Task:
+        """Guarantee tasks never remain stuck in 'running' or with 'pending' verifications."""
+        if task.status in ("completed", "failed", "cancelled"):
+            return task
+        elapsed = int((time.perf_counter() - started_perf) * 1000)
+        for st in task.steps:
+            if st.status in ("running", "pending"):
+                st.status = "failed"
+                if not st.note:
+                    st.note = error_message
+        task.status = "failed"
+        task.completed_at = task.completed_at or datetime.now(timezone.utc)
+        task.duration_ms = (task.duration_ms or 0) + elapsed
+        task.error_message = error_message
+        if plan is not None:
+            task.verifications_json = self._build_verifications(
+                plan, task.steps, passed=False, failure_reason=error_message
+            )
+        else:
+            existing = list(task.verifications_json or [])
+            now_iso = datetime.now(timezone.utc).isoformat()
+            task.verifications_json = [
+                {
+                    **v,
+                    "status": "failed" if v.get("status") == "pending" else v.get("status", "failed"),
+                    "detail": error_message if v.get("status") == "pending" else v.get("detail"),
+                    "timestamp": now_iso,
+                }
+                for v in existing
+            ]
+        self._cleanup_excel_session(task.id)
+        self._add_log(db, task.id, "ERROR", "orchestrator", error_message)
         db.commit()
         db.refresh(task)
         return task
@@ -1551,6 +1779,49 @@ class TaskOrchestrator:
             )
 
         await self._cleanup_session(db, session_id)
+        db.commit()
+        db.refresh(task)
+        return task
+
+    def _finalize_unhandled_failure(
+        self,
+        db: Session,
+        task: Task,
+        plan: Optional[TaskExecutionPlan],
+        error_message: str,
+        started_perf: float,
+    ) -> Task:
+        """Guarantee tasks never remain stuck in 'running' or with 'pending' verifications."""
+        if task.status in ("completed", "failed", "cancelled"):
+            return task
+        elapsed = int((time.perf_counter() - started_perf) * 1000)
+        for st in task.steps:
+            if st.status in ("running", "pending"):
+                st.status = "failed"
+                if not st.note:
+                    st.note = error_message
+        task.status = "failed"
+        task.completed_at = task.completed_at or datetime.now(timezone.utc)
+        task.duration_ms = (task.duration_ms or 0) + elapsed
+        task.error_message = error_message
+        if plan is not None:
+            task.verifications_json = self._build_verifications(
+                plan, task.steps, passed=False, failure_reason=error_message
+            )
+        else:
+            existing = list(task.verifications_json or [])
+            now_iso = datetime.now(timezone.utc).isoformat()
+            task.verifications_json = [
+                {
+                    **v,
+                    "status": "failed" if v.get("status") == "pending" else v.get("status", "failed"),
+                    "detail": error_message if v.get("status") == "pending" else v.get("detail"),
+                    "timestamp": now_iso,
+                }
+                for v in existing
+            ]
+        self._cleanup_excel_session(task.id)
+        self._add_log(db, task.id, "ERROR", "orchestrator", error_message)
         db.commit()
         db.refresh(task)
         return task
@@ -2279,6 +2550,93 @@ class TaskOrchestrator:
                 return task
 
             action_name = planned_step.action_type.strip().lower()
+            if _is_excel_step(planned_step):
+                try:
+                    excel_note, excel_data = self._execute_excel_step(
+                        task.id,
+                        planned_step,
+                        merged_structured=structured_result,
+                    )
+                    if planned_step.action_type == "excel_save":
+                        saved_path = self._task_excel_paths.get(task.id)
+                        if saved_path is not None:
+                            from app.services.generated_files import persist_generated_excel
+
+                            gen_file = persist_generated_excel(db, task, saved_path)
+                            if gen_file is not None:
+                                base_sr = (
+                                    _dump_structured(structured_result)
+                                    if structured_result is not None
+                                    else dict(task.structured_results_json or {})
+                                )
+                                base_sr["generated_file"] = {
+                                    "id": gen_file.id,
+                                    "originalFilename": gen_file.original_filename,
+                                    "fileType": gen_file.file_type,
+                                    "sizeBytes": gen_file.size_bytes,
+                                    "storageStatus": gen_file.storage_status,
+                                    "createdAt": gen_file.created_at.isoformat(),
+                                }
+                                task.structured_results_json = base_sr
+                    if db_step is not None:
+                        db_step.status = "completed"
+                        db_step.note = excel_note
+                    self._add_log(db, task.id, "INFO", "excel_engine", excel_note)
+                    db.commit()
+                    continue
+                except (ExcelEngineError, AppError) as exc:
+                    if db_step is not None:
+                        db_step.status = "failed"
+                        db_step.note = exc.message
+                    task.status = "failed"
+                    task.completed_at = datetime.now(timezone.utc)
+                    task.error_message = exc.message
+                    task.verifications_json = self._build_verifications(
+                        plan, task.steps, passed=False, failure_reason=exc.message
+                    )
+                    self._cleanup_excel_session(task.id)
+                    self._add_log(db, task.id, "ERROR", "excel_engine", exc.message)
+                    db.commit()
+                    db.refresh(task)
+                    return task
+
+            if action_name in ("verify", "assert") and (
+                extracted_records
+                or any(
+                    tok in (planned_step.target_description or "").lower()
+                    for tok in ("extract", "product", "record", "result", "item", "data", "price")
+                )
+            ):
+                if extracted_records:
+                    ver_msg = f"Verified {len(extracted_records)} structured record(s) extracted."
+                    if db_step is not None:
+                        db_step.status = "completed"
+                        db_step.note = ver_msg
+                    self._add_log(
+                        db,
+                        task.id,
+                        "INFO",
+                        "verification",
+                        ver_msg,
+                        {"step_number": planned_step.step_number, "count": len(extracted_records)},
+                    )
+                    db.commit()
+                    continue
+                err_msg = "Verification failed: 0 structured records were extracted."
+                if db_step is not None:
+                    db_step.status = "failed"
+                    db_step.note = err_msg
+                task.status = "failed"
+                task.completed_at = datetime.now(timezone.utc)
+                task.error_message = err_msg
+                task.verifications_json = self._build_verifications(
+                    plan, task.steps, passed=False, failure_reason=err_msg
+                )
+                self._add_log(db, task.id, "ERROR", "verification", err_msg)
+                db.commit()
+                db.refresh(task)
+                return task
+
             if action_name not in ALLOWED_EXTENSION_ACTIONS:
                 msg = f"Action '{action_name}' is not allowed in Chrome Extension mode."
                 if db_step is not None:
@@ -2344,6 +2702,41 @@ class TaskOrchestrator:
                 db.refresh(task)
                 return task
 
+            # Direct Amazon search URL fallback if Chrome Extension search input was unavailable on a normal Amazon page
+            if (
+                ext_res.status == "failed"
+                and action_name == "type"
+                and _is_amazon_domain(ext_res.current_url or last_url)
+                and _is_amazon_search_target(planned_step.target_description, planned_step.expected_outcome)
+                and (dispatch_value or "").strip()
+                and not any(
+                    k in (ext_res.error_message or "").lower()
+                    for k in ("captcha", "robot", "blocked", "anti-bot")
+                )
+            ):
+                from urllib.parse import quote_plus, urlparse
+
+                amz_parsed = urlparse(ext_res.current_url or last_url)
+                if amz_parsed.netloc:
+                    fallback_search_url = (
+                        f"{amz_parsed.scheme or 'https'}://{amz_parsed.netloc}"
+                        f"/s?k={quote_plus(str(dispatch_value).strip())}"
+                    )
+                    ext_res = await self.extension_bridge.dispatch_command(
+                        task_id=task_id_val,
+                        step_number=planned_step.step_number,
+                        action="navigate",
+                        target=fallback_search_url,
+                        value=None,
+                        expected_outcome=planned_step.expected_outcome,
+                        user_id=task_user_id,
+                        timeout_seconds=45.0,
+                    )
+                    if ext_res.status == "completed":
+                        ext_res.note = (
+                            f"Amazon search input unavailable; navigated directly to '{fallback_search_url}'."
+                        )
+
             task = self._reattach_task(db, task)
             step_by_index = {s.step_index: s for s in task.steps}
             db_step = step_by_index.get(planned_step.step_number)
@@ -2398,6 +2791,35 @@ class TaskOrchestrator:
             if ext_res.status in ("blocked", "failed"):
                 elapsed = int((time.perf_counter() - started_perf) * 1000)
                 err_msg = ext_res.error_message or f"Chrome Extension step {planned_step.step_number} failed."
+                if ext_res.diagnostics:
+                    try:
+                        from app.services.diagnostics import save_failure_diagnostics
+
+                        d = ext_res.diagnostics
+                        saved_diag = save_failure_diagnostics(
+                            engine="chrome_extension",
+                            stage=f"step_{planned_step.step_number}_{action_name}",
+                            task_id=task.id,
+                            url=str(d.get("url") or last_url or ""),
+                            title=str(d.get("title") or ext_res.page_title or ""),
+                            ready_state=str(d.get("readyState") or ""),
+                            total_cards=int(d.get("totalCards") or 0),
+                            visible_cards=int(d.get("visibleCards") or 0),
+                            html=d.get("html"),
+                            screenshot_data_url=d.get("screenshotDataUrl"),
+                            timings_ms=d.get("timingsMs") if isinstance(d.get("timingsMs"), dict) else None,
+                            extra={"error_message": err_msg, "nav_race": d.get("navRace")},
+                        )
+                        self._add_log(
+                            db,
+                            task.id,
+                            "INFO",
+                            "diagnostics",
+                            f"Saved Chrome Extension failure diagnostics to '{saved_diag.get('jsonPath')}'.",
+                            saved_diag,
+                        )
+                    except Exception as diag_exc:
+                        logger.warning("Failed to save Chrome Extension diagnostics: %s", diag_exc)
                 if db_step is not None:
                     db_step.status = "failed"
                     db_step.duration_ms = elapsed
@@ -2410,6 +2832,7 @@ class TaskOrchestrator:
                     plan, task.steps, passed=False, failure_reason=err_msg
                 )
                 self._add_log(db, task.id, "ERROR", "chrome_extension", err_msg)
+                self.extension_bridge.mark_task_finished(task.id, user_id=task.user_id)
                 db.commit()
                 db.refresh(task)
                 return task
@@ -2445,6 +2868,8 @@ class TaskOrchestrator:
                         else []
                     ),
                 )
+                task.extracted_data_json = extracted_records
+                task.structured_results_json = structured_result.model_dump(mode="json")
 
             if db_step is not None:
                 db_step.status = "completed"
@@ -2459,6 +2884,7 @@ class TaskOrchestrator:
             )
             db.commit()
 
+        self._cleanup_excel_session(task.id)
         total_elapsed = int((time.perf_counter() - started_perf) * 1000)
         task.duration_ms = (task.duration_ms or 0) + total_elapsed
         task.extracted_data_json = extracted_records
@@ -2475,6 +2901,7 @@ class TaskOrchestrator:
             "chrome_extension",
             f"Chrome Extension task completed ({len(extracted_records)} verified record(s)).",
         )
+        self.extension_bridge.mark_task_finished(task.id, user_id=task.user_id)
         db.commit()
         db.refresh(task)
         return task
@@ -2756,7 +3183,6 @@ class TaskOrchestrator:
         if (
             start_from_step > 1
             and (getattr(task, "browser_engine", "playwright") or "playwright") == "chrome_extension"
-            and task.mode == "autonomous"
         ):
             return await self._run_chrome_extension_task(
                 db,
@@ -2944,9 +3370,9 @@ class TaskOrchestrator:
                 or "extracted" in raw_val.lower()
                 or ("company" in raw_val.lower() and "data" in raw_val.lower())
             )
+            merged_records = _get_structured_records(merged_structured)
             if (
-                merged_structured is not None
-                and merged_structured.records
+                merged_records
                 and (
                     is_placeholder
                     or (
@@ -2958,10 +3384,19 @@ class TaskOrchestrator:
                     )
                 )
             ):
-                # Determine target column count (e.g. A2:C6 -> 3 columns)
-                col_count = 2
+                # Read existing Row 1 headers if available so fields align by column semantics
+                sheet_headers: List[str] = []
+                try:
+                    hdr_raw = self.excel_engine.read_cells(excel_sid, "A1:Z1", sheet_name=sheet_name)
+                    if isinstance(hdr_raw, list) and hdr_raw:
+                        first_row = hdr_raw[0] if isinstance(hdr_raw[0], (list, tuple)) else hdr_raw
+                        sheet_headers = [str(c).strip() for c in first_row if c is not None and str(c).strip()]
+                except Exception:
+                    sheet_headers = []
+
                 coord_part = step.target_description.split("!")[-1].strip()
                 range_m = re.match(r"^([A-Za-z]+)[0-9]+:([A-Za-z]+)[0-9]+$", coord_part)
+                col_count = 2
                 if range_m:
                     col_count = max(
                         2,
@@ -2969,17 +3404,28 @@ class TaskOrchestrator:
                         - column_index_from_string(range_m.group(1).upper())
                         + 1,
                     )
-                has_prices = any(rec.get("price") is not None for rec in merged_structured.records)
+                elif sheet_headers:
+                    col_count = len(sheet_headers)
+
                 rows_to_write: List[List[Any]] = []
-                for rec in merged_structured.records:
-                    name = rec.get("title") or rec.get("company_name") or rec.get("name") or ""
-                    site = rec.get("url") or rec.get("website") or ""
-                    price = rec.get("price")
-                    if col_count >= 3 or has_prices:
-                        if name and (site or price):
-                            rows_to_write.append([name, str(price or "Unavailable"), str(site or "")])
-                    elif name and site:
-                        rows_to_write.append([name, site])
+                if sheet_headers and len(sheet_headers) >= 2:
+                    use_headers = sheet_headers[:col_count] if range_m else sheet_headers
+                    for rec in merged_records:
+                        row_vals = [_map_record_value_for_header(rec, hdr) for hdr in use_headers]
+                        if any(str(v).strip() not in ("", "N/A") for v in row_vals):
+                            rows_to_write.append(row_vals)
+                else:
+                    has_prices = any(rec.get("price") is not None for rec in merged_records)
+                    for rec in merged_records:
+                        name = sanitize_missing_value(rec.get("title") or rec.get("company_name") or rec.get("name"), "")
+                        site = normalize_url_value(rec.get("url") or rec.get("website")) or "N/A"
+                        price = rec.get("price")
+                        price_txt = "N/A" if price is None else str(price)
+                        if col_count >= 3 or has_prices:
+                            if name and (site != "N/A" or price_txt != "N/A"):
+                                rows_to_write.append([name, price_txt, site])
+                        elif name and site != "N/A":
+                            rows_to_write.append([name, site])
                 if not rows_to_write:
                     raise ExcelEngineError(
                         "No valid extracted records available to write to Excel."
@@ -2992,7 +3438,7 @@ class TaskOrchestrator:
                 else:
                     parsed = rows_to_write
             else:
-                parsed = _parse_excel_input(step.input_value, step.target_description)
+                parsed = _sanitize_excel_write_values(_parse_excel_input(step.input_value, step.target_description))
             self.excel_engine.write_cells(
                 excel_sid,
                 step.target_description,
@@ -3163,19 +3609,18 @@ class TaskOrchestrator:
         cls,
         step: PlannedStep,
         prompt: str,
-        merged_structured: Optional[StructuredExtractionResult],
+        merged_structured: Optional[Any],
     ) -> tuple[bool, str]:
         """Verify persisted/merged structured records directly without querying the DOM."""
-        if merged_structured is None or not merged_structured.records:
+        records = _get_structured_records(merged_structured)
+        if not records:
             return False, f"Verification '{step.target_description}' failed: no extracted records."
 
-        cls._finalize_requested_metadata_fields(prompt, merged_structured.records)
-        unique_records = deduplicate_records(merged_structured.records)
-        req_count = (
-            merged_structured.requested_count
-            if merged_structured.requested_count is not None
-            else parse_requested_count(prompt)
-        )
+        cls._finalize_requested_metadata_fields(prompt, records)
+        unique_records = deduplicate_records(records)
+        req_count = _get_structured_requested_count(merged_structured)
+        if req_count is None:
+            req_count = parse_requested_count(prompt)
         actual_count = len(unique_records)
         if req_count is not None and actual_count < req_count:
             return (
@@ -3259,7 +3704,7 @@ class TaskOrchestrator:
         self,
         prompt: str,
         plan: TaskExecutionPlan,
-        structured: Optional[StructuredExtractionResult],
+        structured: Optional[Any],
         has_extract_step: bool,
     ) -> tuple[bool, List[Dict[str, Any]], Optional[str]]:
         """
@@ -3271,13 +3716,14 @@ class TaskOrchestrator:
         overall_ok = True
         failure_reasons: List[str] = []
 
+        structured_records = _get_structured_records(structured)
+        structured_type = _get_structured_type(structured)
+
         if has_extract_step:
-            req_count = (
-                structured.requested_count
-                if structured and structured.requested_count is not None
-                else parse_requested_count(prompt)
-            )
-            actual_count = len(structured.records) if structured else 0
+            req_count = _get_structured_requested_count(structured)
+            if req_count is None:
+                req_count = parse_requested_count(prompt)
+            actual_count = len(structured_records)
 
             # 1. Record count assertion
             if actual_count == 0:
@@ -3329,14 +3775,55 @@ class TaskOrchestrator:
                 )
 
             # 2. Required field & pairing assertion
-            if structured and structured.records:
-                if structured.type == "product":
-                    missing_titles = sum(1 for r in structured.records if not r.get("title"))
-                    with_prices = sum(1 for r in structured.records if r.get("price") is not None)
+            if structured_records:
+                if structured_type == "product":
+                    missing_titles = sum(1 for r in structured_records if not r.get("title"))
+                    bad_banner_titles = sum(
+                        1
+                        for r in structured_records
+                        if is_promotional_or_banner_record(r.get("title"), r.get("url"), r.get("description"))
+                    )
+                    url_in_rating_or_price = sum(
+                        1
+                        for r in structured_records
+                        if any(
+                            isinstance(r.get(f), str)
+                            and ("http://" in str(r.get(f)).lower() or "https://" in str(r.get(f)).lower())
+                            for f in ("price", "rating", "review_count")
+                        )
+                    )
+                    mismatched_models = sum(
+                        1
+                        for r in structured_records
+                        if r.get("title")
+                        and not record_matches_search_query(str(r.get("title")), prompt, str(r.get("url") or ""))
+                    )
+                    with_prices = sum(1 for r in structured_records if r.get("price") is not None)
+                    with_ratings = sum(
+                        1
+                        for r in structured_records
+                        if normalize_rating_value(r.get("rating")) is not None
+                    )
                     wants_price = "price" in prompt.lower()
+                    wants_rating = "rating" in prompt.lower()
                     if missing_titles > 0:
                         overall_ok = False
                         msg = f"{missing_titles} product record(s) missing title."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif bad_banner_titles > 0:
+                        overall_ok = False
+                        msg = f"{bad_banner_titles} record(s) contain promotional/badge titles instead of real products."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif url_in_rating_or_price > 0:
+                        overall_ok = False
+                        msg = f"{url_in_rating_or_price} product record(s) contain a URL in price/rating/review field."
+                        failure_reasons.append(msg)
+                        field_ok = False
+                    elif mismatched_models > 0:
+                        overall_ok = False
+                        msg = f"{mismatched_models} product record(s) do not match the requested model/query."
                         failure_reasons.append(msg)
                         field_ok = False
                     elif wants_price and with_prices == 0:
@@ -3344,30 +3831,35 @@ class TaskOrchestrator:
                         msg = "Prices were requested, but 0 product records contained a valid price."
                         failure_reasons.append(msg)
                         field_ok = False
+                    elif wants_rating and with_ratings == 0:
+                        overall_ok = False
+                        msg = "Ratings were requested, but 0 product records contained a valid rating."
+                        failure_reasons.append(msg)
+                        field_ok = False
                     else:
                         msg = (
-                            f"All {actual_count} product records have titles; "
-                            f"{with_prices}/{actual_count} include paired prices."
+                            f"All {actual_count} product records verified: valid titles, "
+                            f"{with_prices}/{actual_count} prices, {with_ratings}/{actual_count} ratings."
                         )
                         field_ok = True
-                elif structured.type == "article":
+                elif structured_type == "article":
                     is_single_page_paragraphs = any(
-                        r.get("article_title") and r.get("summary") for r in structured.records
+                        r.get("article_title") and r.get("summary") for r in structured_records
                     )
                     missing_titles = sum(
-                        1 for r in structured.records if not (r.get("headline") or r.get("article_title") or r.get("title"))
+                        1 for r in structured_records if not (r.get("headline") or r.get("article_title") or r.get("title"))
                     )
                     wants_url = any(kw in prompt.lower() for kw in ("url", "link", "href"))
                     wants_points = "point" in prompt.lower() or "score" in prompt.lower()
                     wants_author = "author" in prompt.lower() or "by " in prompt.lower()
-                    missing_urls = sum(1 for r in structured.records if not r.get("url"))
+                    missing_urls = sum(1 for r in structured_records if not r.get("url"))
                     listing_echo_urls = sum(
                         1
-                        for r in structured.records
+                        for r in structured_records
                         if r.get("url") and r.get("listing_url") and str(r.get("url")).rstrip("/") == str(r.get("listing_url")).rstrip("/")
                     )
-                    with_points = sum(1 for r in structured.records if r.get("points") is not None)
-                    with_author = sum(1 for r in structured.records if r.get("author"))
+                    with_points = sum(1 for r in structured_records if r.get("points") is not None)
+                    with_author = sum(1 for r in structured_records if r.get("author"))
 
                     if missing_titles > 0:
                         overall_ok = False
@@ -3401,10 +3893,10 @@ class TaskOrchestrator:
                     wants_product_price = (
                         "price" in prompt.lower()
                         and any(kw in prompt.lower() for kw in ("product", "laptop", "shop", "ecommerce"))
-                        and not any("workbook_path" in r for r in structured.records)
+                        and not any("workbook_path" in r for r in structured_records)
                     )
                     empty_rows = sum(
-                        1 for r in structured.records if not any(v is not None and str(v).strip() for v in r.values())
+                        1 for r in structured_records if not any(v is not None and str(v).strip() for v in r.values())
                     )
                     if wants_product_price:
                         overall_ok = False
@@ -3417,7 +3909,7 @@ class TaskOrchestrator:
                         failure_reasons.append(msg)
                         field_ok = False
                     else:
-                        msg = f"All {actual_count} extracted {structured.type} records contain non-empty DOM values."
+                        msg = f"All {actual_count} extracted {structured_type} records contain non-empty DOM values."
                         field_ok = True
 
                 checks.append(
@@ -3661,7 +4153,7 @@ class TaskOrchestrator:
                 )
                 site_session_id = handle.id
 
-                from urllib.parse import quote_plus, urlparse as _urlparse
+                from urllib.parse import quote_plus, urlparse, urlparse as _urlparse
 
                 parsed_site = _urlparse(site_url)
                 initial_nav_url = site_url

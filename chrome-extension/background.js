@@ -1,8 +1,109 @@
-const DEFAULT_BACKEND_URL = "http://127.0.0.1:8000";
+const DEFAULT_BACKEND_URL = "https://zoperator-backend.onrender.com";
 const HEARTBEAT_ALARM = "zoperator-heartbeat";
+
+function normalizeBackendUrl(raw) {
+  const trimmed = String(raw || "").trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    throw new Error("Backend URL cannot be empty.");
+  }
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error("Enter a valid http:// or https:// Backend URL.");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Backend URL must start with http:// or https://.");
+  }
+  return trimmed;
+}
 
 let pollTimerId = null;
 let isPolling = false;
+const taskTabMap = new Map();
+const TASK_TAB_TTL_MS = 30 * 60 * 1000;
+
+function getSessionStorageArea() {
+  return chrome.storage && chrome.storage.session ? chrome.storage.session : chrome.storage.local;
+}
+
+async function loadTaskTabMap() {
+  try {
+    const area = getSessionStorageArea();
+    const data = await area.get(["zopTaskTabs"]);
+    const raw = (data && data.zopTaskTabs) || {};
+    const now = Date.now();
+    for (const [tid, entry] of Object.entries(raw)) {
+      if (entry && typeof entry.tabId === "number" && now - (entry.updatedAt || 0) < TASK_TAB_TTL_MS) {
+        taskTabMap.set(tid, entry);
+      }
+    }
+  } catch {
+    // ignore storage read errors
+  }
+}
+
+async function saveTaskTabMap() {
+  try {
+    const area = getSessionStorageArea();
+    const obj = {};
+    for (const [tid, entry] of taskTabMap.entries()) {
+      obj[tid] = entry;
+    }
+    await area.set({ zopTaskTabs: obj });
+  } catch {
+    // ignore storage write errors
+  }
+}
+
+async function getPinnedTab(taskId) {
+  if (!taskId) return null;
+  if (!taskTabMap.has(taskId)) {
+    await loadTaskTabMap();
+  }
+  const entry = taskTabMap.get(taskId);
+  if (!entry || typeof entry.tabId !== "number") return null;
+  try {
+    const tab = await chrome.tabs.get(entry.tabId);
+    if (!tab) {
+      taskTabMap.delete(taskId);
+      await saveTaskTabMap();
+      return null;
+    }
+    return tab;
+  } catch {
+    taskTabMap.delete(taskId);
+    await saveTaskTabMap();
+    return null;
+  }
+}
+
+async function setPinnedTab(taskId, tabId) {
+  if (!taskId || typeof tabId !== "number") return;
+  taskTabMap.set(taskId, { tabId, updatedAt: Date.now() });
+  await saveTaskTabMap();
+}
+
+async function clearPinnedTab(taskId) {
+  if (!taskId) return;
+  if (taskTabMap.delete(taskId)) {
+    console.info("[Z-Operator] Cleared pinned tab for task:", taskId);
+    await saveTaskTabMap();
+  }
+}
+
+chrome.tabs.onRemoved.addListener((closedTabId) => {
+  let changed = false;
+  for (const [tid, entry] of taskTabMap.entries()) {
+    if (entry && entry.tabId === closedTabId) {
+      taskTabMap.delete(tid);
+      changed = true;
+    }
+  }
+  if (changed) {
+    void saveTaskTabMap();
+  }
+});
 
 async function getConfig() {
   const data = await chrome.storage.local.get([
@@ -83,12 +184,45 @@ async function apiFetch(path, options = {}, token = null, timeoutMs = 12000) {
 
 async function waitForTabComplete(tabId, timeoutMs = 18000) {
   const start = Date.now();
+  const initialTab = await chrome.tabs.get(tabId);
+  const initialStatus = initialTab ? initialTab.status : "unknown";
+  const initialUrl = initialTab ? initialTab.url : "";
+  let sawLoading = initialStatus === "loading";
+  let lastTab = initialTab;
   while (Date.now() - start < timeoutMs) {
     const tab = await chrome.tabs.get(tabId);
-    if (tab && tab.status === "complete") return tab;
+    lastTab = tab;
+    if (tab && tab.status === "loading") sawLoading = true;
+    if (tab && tab.status === "complete") {
+      return {
+        tab,
+        navRace: {
+          initialStatus,
+          initialUrl,
+          sawLoading,
+          resolvedStatus: tab.status,
+          resolvedUrl: tab.url || "",
+          resolvedOnFirstPollWithoutLoading: initialStatus === "complete" && !sawLoading,
+          elapsedMs: Date.now() - start,
+        },
+      };
+    }
     await new Promise((r) => setTimeout(r, 350));
   }
-  return await chrome.tabs.get(tabId);
+  lastTab = await chrome.tabs.get(tabId);
+  return {
+    tab: lastTab,
+    navRace: {
+      initialStatus,
+      initialUrl,
+      sawLoading,
+      resolvedStatus: lastTab ? lastTab.status : "unknown",
+      resolvedUrl: lastTab ? lastTab.url || "" : "",
+      resolvedOnFirstPollWithoutLoading: false,
+      timedOut: true,
+      elapsedMs: Date.now() - start,
+    },
+  };
 }
 
 async function sendActionToTab(tabId, command) {
@@ -110,8 +244,10 @@ async function sendActionToTab(tabId, command) {
 }
 
 async function executeCommand(cmd) {
-  const tabInfo = await getActiveTabInfo();
-  let targetTabId = tabInfo.tabId;
+  const taskId = cmd.taskId || cmd.task_id || null;
+  const pinnedTab = await getPinnedTab(taskId);
+  let targetTabId = pinnedTab ? pinnedTab.id : null;
+  let currentTabUrl = pinnedTab ? (pinnedTab.url || "") : "";
 
   if (cmd.action === "navigate") {
     const url = (cmd.target || "").trim();
@@ -122,15 +258,32 @@ async function executeCommand(cmd) {
       };
     }
 
-    // Do not overwrite the user's open Z-Operator dashboard tab
-    if (!targetTabId || isZOperatorTabUrl(tabInfo.url) || (tabInfo.url || "").startsWith("chrome")) {
-      const created = await chrome.tabs.create({ url, active: true });
-      targetTabId = created.id;
+    if (pinnedTab) {
+      await chrome.tabs.update(pinnedTab.id, { url, active: true });
+      targetTabId = pinnedTab.id;
     } else {
-      await chrome.tabs.update(targetTabId, { url, active: true });
+      const tabInfo = await getActiveTabInfo();
+      targetTabId = tabInfo.tabId;
+      // Do not overwrite the user's open Z-Operator dashboard tab
+      if (!targetTabId || isZOperatorTabUrl(tabInfo.url) || (tabInfo.url || "").startsWith("chrome")) {
+        const created = await chrome.tabs.create({ url, active: true });
+        targetTabId = created.id;
+      } else {
+        await chrome.tabs.update(targetTabId, { url, active: true });
+      }
+      await setPinnedTab(taskId, targetTabId);
     }
 
-    const loaded = await waitForTabComplete(targetTabId, 18000);
+    console.info("[Z-Operator] Tab target:", {
+      taskId,
+      pinnedTabId: targetTabId,
+      currentUrl: url,
+      action: cmd.action,
+      stepNumber: cmd.stepNumber,
+    });
+
+    const waitRes = await waitForTabComplete(targetTabId, 18000);
+    const loaded = waitRes.tab;
     try {
       const check = await sendActionToTab(targetTabId, { action: "check_auth", target: "" });
       return {
@@ -148,6 +301,23 @@ async function executeCommand(cmd) {
       };
     }
   }
+
+  if (!targetTabId) {
+    const tabInfo = await getActiveTabInfo();
+    targetTabId = tabInfo.tabId;
+    currentTabUrl = tabInfo.url || "";
+    if (targetTabId && taskId) {
+      await setPinnedTab(taskId, targetTabId);
+    }
+  }
+
+  console.info("[Z-Operator] Tab target:", {
+    taskId,
+    pinnedTabId: targetTabId,
+    currentUrl: currentTabUrl,
+    action: cmd.action,
+    stepNumber: cmd.stepNumber,
+  });
 
   if (cmd.action === "wait") {
     const raw = String(cmd.value || cmd.target || "").trim().toLowerCase();
@@ -232,16 +402,37 @@ async function executeCommand(cmd) {
     };
   }
 
+  const tStart = Date.now();
   const res = await sendActionToTab(targetTabId, cmd);
+  const actionMs = Date.now() - tStart;
+  if (res && (res.status === "failed" || res.status === "blocked")) {
+    try {
+      const shotUrl = await chrome.tabs.captureVisibleTab(null, { format: "png" });
+      res.diagnostics = { ...(res.diagnostics || {}), screenshotDataUrl: shotUrl, timingsMs: { actionMs } };
+    } catch {
+      res.diagnostics = { ...(res.diagnostics || {}), timingsMs: { actionMs } };
+    }
+    return res;
+  }
   if (res && res.status === "completed" && ["click", "type", "submit"].includes(cmd.action)) {
     await new Promise((r) => setTimeout(r, 1200));
     const tab = await chrome.tabs.get(targetTabId);
+    let navRace = null;
     if (tab && tab.status !== "complete") {
-      await waitForTabComplete(targetTabId, 15000);
+      const waitRes = await waitForTabComplete(targetTabId, 15000);
+      navRace = waitRes.navRace;
+    } else {
+      navRace = {
+        initialStatus: tab ? tab.status : "unknown",
+        initialUrl: tab ? tab.url || "" : "",
+        sawLoading: false,
+        skippedWaitForTabComplete: true,
+        elapsedMs: 1200,
+      };
     }
     try {
       const post = await sendActionToTab(targetTabId, { action: "check_auth", target: "" });
-      return {
+      const out = {
         ...res,
         status: post.status === "completed" ? "completed" : post.status,
         login_reason: post.login_reason || res.login_reason,
@@ -249,6 +440,15 @@ async function executeCommand(cmd) {
         current_url: post.current_url || res.current_url,
         page_title: post.page_title || res.page_title,
       };
+      if (out.status === "failed" || out.status === "blocked") {
+        try {
+          const shotUrl = await chrome.tabs.captureVisibleTab(null, { format: "png" });
+          out.diagnostics = { ...(post.diagnostics || {}), screenshotDataUrl: shotUrl, navRace, timingsMs: { actionMs } };
+        } catch {
+          out.diagnostics = { ...(post.diagnostics || {}), navRace, timingsMs: { actionMs } };
+        }
+      }
+      return out;
     } catch {
       return res;
     }
@@ -299,9 +499,14 @@ async function pollOnce() {
   isPolling = true;
   try {
     const next = await apiFetch("/api/extension/commands/next", { method: "GET" }, cfg.extensionToken);
+    if (next && Array.isArray(next.finishedTaskIds)) {
+      for (const finishedId of next.finishedTaskIds) {
+        await clearPinnedTab(finishedId);
+      }
+    }
     if (next && next.hasCommand && next.command) {
       const cmd = next.command;
-      console.info("[Z-Operator] Command received:", cmd.commandId, cmd.action, cmd.stepNumber);
+      console.info("[Z-Operator] Command received:", cmd.commandId, cmd.action, cmd.stepNumber, "task:", cmd.taskId);
       let result;
       try {
         result = await executeCommand(cmd);
@@ -310,6 +515,9 @@ async function pollOnce() {
           status: "failed",
           error_message: execErr instanceof Error ? execErr.message : String(execErr),
         };
+      }
+      if (result && (result.status === "failed" || result.status === "blocked") && cmd.taskId) {
+        await clearPinnedTab(cmd.taskId);
       }
       console.info("[Z-Operator] Submitting result:", cmd.commandId, result.status);
       await apiFetch(
@@ -387,11 +595,47 @@ void resumeIfPaired();
 
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   (async () => {
+    if (msg.type === "ZOP_SAVE_BACKEND_URL") {
+      const normalized = normalizeBackendUrl(msg.backendUrl);
+      const prev = await getConfig();
+      const changed = prev.backendUrl !== normalized;
+      if (changed && prev.extensionToken) {
+        stopCommandPolling();
+        await chrome.storage.local.set({
+          backendUrl: normalized,
+          extensionId: null,
+          extensionToken: null,
+          lastStatus: "disconnected",
+          lastError: null,
+        });
+      } else {
+        await chrome.storage.local.set({
+          backendUrl: normalized,
+          lastError: null,
+        });
+      }
+      let backendReachable = false;
+      let healthError = null;
+      try {
+        await apiFetch("/api/health", { method: "GET" }, null, 8000);
+        backendReachable = true;
+      } catch (healthErr) {
+        healthError = healthErr instanceof Error ? healthErr.message : String(healthErr);
+      }
+      const updated = await getConfig();
+      sendResponse({
+        ok: true,
+        config: updated,
+        backendReachable,
+        healthError,
+      });
+      return;
+    }
+
     if (msg.type === "ZOP_PAIR") {
       if (msg.backendUrl) {
-        await chrome.storage.local.set({
-          backendUrl: String(msg.backendUrl).trim().replace(/\/+$/, ""),
-        });
+        const normalized = normalizeBackendUrl(msg.backendUrl);
+        await chrome.storage.local.set({ backendUrl: normalized });
       }
       const tab = await getActiveTabInfo();
       const data = await apiFetch("/api/extension/pair/complete", {

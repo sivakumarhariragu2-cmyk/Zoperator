@@ -1,6 +1,6 @@
-from typing import List, Literal, Optional
+from typing import Any, List, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 PlannedActionType = Literal[
     "navigate",
@@ -31,6 +31,46 @@ class PlannedStep(BaseModel):
     expected_outcome: str = Field(..., min_length=1, max_length=1000)
     verification_criteria: str = Field(..., min_length=1, max_length=1000)
     input_value: Optional[str] = Field(default=None, max_length=2000)
+
+    @model_validator(mode="before")
+    @classmethod
+    def normalize_empty_target_description(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_target = data.get("target_description")
+        if raw_target is not None and str(raw_target).strip():
+            return data
+
+        action = str(data.get("action_type") or "").strip().lower()
+        # Navigation steps must always provide an explicit URL; never invent one.
+        if action == "navigate":
+            return data
+
+        input_val = str(data.get("input_value") or "").strip()
+        expected = str(data.get("expected_outcome") or "").strip()
+        criteria = str(data.get("verification_criteria") or "").strip()
+
+        defaults = {
+            "wait": input_val or "1500ms",
+            "scroll": "page",
+            "extract": "body",
+            "verify": "page content",
+            "assert": "page content",
+        }
+        if action in defaults:
+            derived = defaults[action]
+        elif input_val:
+            derived = input_val[:120]
+        elif expected:
+            derived = expected[:120]
+        elif criteria:
+            derived = criteria[:120]
+        else:
+            return data
+
+        updated = dict(data)
+        updated["target_description"] = derived
+        return updated
 
     @field_validator("target_description", "expected_outcome", "verification_criteria")
     @classmethod

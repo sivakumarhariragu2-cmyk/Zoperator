@@ -92,6 +92,241 @@ def _canonicalize_url_key(raw_url: str) -> str:
     return cleaned.split("#", 1)[0].rstrip("/").lower()
 
 
+_PROMO_BANNER_RE = re.compile(
+    r"^(?:sponsored|advertisement|promoted|ad|shop\s+now|learn\s+more|see\s+more|"
+    r"deals?\s+of\s+the\s+day|limited\s+time\s+deal|up\s+to\s+\d+%\s+off|"
+    r"results?\s+for|related\s+searches|more\s+results)$",
+    re.IGNORECASE,
+)
+_PROMO_PHRASE_RE = re.compile(
+    r"\b(?:sponsored\s+ad|advertisement|banner\s+ad|featured\s+brand|editorial\s+recommendations)\b",
+    re.IGNORECASE,
+)
+_URL_VALUE_RE = re.compile(r"^(?:https?://|www\.)\S+", re.IGNORECASE)
+_RATING_VALUE_RE = re.compile(r"\b([0-5](?:\.\d{1,2})?)\s*(?:out\s+of\s+5|/5|stars?)?\b", re.IGNORECASE)
+_REVIEW_COUNT_RE = re.compile(r"\b(\d[\d,]*)\b")
+_MISSING_TEXT_VALUES = frozenset({"", "none", "null", "undefined", "not found", "unavailable", "#n/a", "n/a"})
+
+
+def sanitize_missing_value(value: Any, fallback: str = "N/A") -> str:
+    """Convert empty/unavailable/Excel-error placeholders into safe 'N/A' text."""
+    if value is None:
+        return fallback
+    text = str(value).strip()
+    if text.lower() in _MISSING_TEXT_VALUES:
+        return fallback
+    return text
+
+
+def normalize_url_value(value: Any) -> Optional[str]:
+    """Validate and return an http(s) URL, or None if invalid/missing."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in _MISSING_TEXT_VALUES:
+        return None
+    if not re.match(r"^https?://\S+", text, re.IGNORECASE):
+        return None
+    return text
+
+
+def normalize_rating_value(value: Any) -> Optional[str]:
+    """Extract a valid numeric rating in [0, 5]; never accept URLs or review counts."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in _MISSING_TEXT_VALUES or _URL_VALUE_RE.match(text):
+        return None
+    if "http://" in text.lower() or "https://" in text.lower():
+        return None
+    low = text.lower()
+    if re.search(r"\b(?:ratings?|reviews?)\b", low) and not re.search(r"(?:out\s+of\s+5|/5|stars?)", low):
+        return None
+    m = _RATING_VALUE_RE.search(text)
+    if not m:
+        return None
+    try:
+        num = float(m.group(1))
+    except ValueError:
+        return None
+    if 0.0 <= num <= 5.0:
+        return f"{num:g}"
+    return None
+
+
+def normalize_review_count_value(value: Any) -> Optional[str]:
+    """Extract a valid integer/formatted review count; never accept URLs."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text or text.lower() in _MISSING_TEXT_VALUES or _URL_VALUE_RE.match(text):
+        return None
+    if "http://" in text.lower() or "https://" in text.lower():
+        return None
+    m = _REVIEW_COUNT_RE.search(text)
+    if not m:
+        return None
+    return m.group(1)
+
+
+_BADGE_TITLE_RE = re.compile(
+    r"^(?:amazon\s+renewed|renewed|refurbished|sponsored|featured|bestseller|best\s+seller|"
+    r"amazon(?:'s)?\s+choice|limited\s+time\s+deal|overall\s+pick)$",
+    re.IGNORECASE,
+)
+_QUERY_STOPWORDS = frozenset(
+    {
+        "open", "go", "to", "visit", "navigate", "directly", "search", "for", "find", "get",
+        "extract", "scrape", "collect", "top", "first", "best", "valid", "the", "a", "an",
+        "and", "or", "with", "from", "on", "in", "of", "at", "save", "export", "create",
+        "excel", "spreadsheet", "workbook", "file", "xlsx", "table", "results", "result",
+        "products", "product", "items", "item", "listings", "listing", "prices", "price",
+        "ratings", "rating", "customer", "reviews", "review", "urls", "url", "links",
+        "link", "names", "name", "title", "titles", "amazon", "flipkart", "croma", "com",
+        "verify", "check", "compare", "list", "show", "data", "details", "info", "into",
+        "documents", "register", "sessions", "generated", "files", "marketplace", "mismatch",
+        "redirects", "redirect", "stop", "report", "wait", "load", "exclude", "sponsored",
+        "accessories", "accessory", "four", "columns", "before", "marking", "task",
+        "completed", "never", "invent", "missing", "values", "actual", "contents", "records",
+        "phone", "phones", "smartphone", "smartphones", "mobile", "mobiles",
+    }
+)
+_MODEL_QUALIFIERS = frozenset({"pro", "max", "ultra", "plus", "mini", "air", "fe", "se", "lite", "neo"})
+_BRAND_FAMILY_ALIASES: Dict[str, Tuple[str, ...]] = {
+    "samsung": ("samsung", "galaxy"),
+    "apple": ("apple", "iphone", "ipad", "macbook"),
+    "google": ("google", "pixel"),
+    "oneplus": ("oneplus", "nord"),
+    "xiaomi": ("xiaomi", "redmi", "poco"),
+}
+_ACCESSORY_RE = re.compile(
+    r"\b(?:back\s+cover|phone\s+case|mobile\s+case|flip\s+cover|bumper\s+case|"
+    r"screen\s+protector|tempered\s+glass|privacy\s+glass|camera\s+lens\s+protector|"
+    r"charging\s+cable|usb\s+cable|type-c\s+cable|power\s+adapter|wall\s+charger|"
+    r"car\s+mount|phone\s+stand|mobile\s+holder|selfie\s+stick|earphones)\b",
+    re.IGNORECASE,
+)
+
+
+def extract_query_identity_tokens(instruction: str) -> List[str]:
+    """Extract meaningful product/model tokens from a search URL or user instruction."""
+    if not instruction:
+        return []
+
+    # 1. Prefer explicit search query parameter (?k=... or ?q=...) when present
+    url_q_match = re.search(r"[?&](?:k|q)=([^&\s]+)", instruction, re.IGNORECASE)
+    if url_q_match:
+        from urllib.parse import unquote_plus
+
+        q_text = unquote_plus(url_q_match.group(1)).lower()
+        q_tokens = [
+            tok
+            for tok in re.findall(r"[a-z0-9]+", q_text)
+            if tok not in _QUERY_STOPWORDS and (len(tok) >= 2 or tok.isdigit())
+        ]
+        if q_tokens:
+            return list(dict.fromkeys(q_tokens))
+
+    # 2. Otherwise inspect only the primary extract/search clauses (avoid boilerplate lines)
+    lines = [ln.strip() for ln in instruction.splitlines() if ln.strip()]
+    relevant_lines = [
+        ln
+        for ln in lines
+        if not re.match(
+            r"^(?:do not|if |wait for|exclude |create |save |verify |never |\- )",
+            ln,
+            re.IGNORECASE,
+        )
+    ]
+    cleaned = re.sub(r"https?://\S+", " ", " ".join(relevant_lines or lines).lower())
+    raw_tokens = re.findall(r"[a-z0-9]+", cleaned)
+    tokens: List[str] = []
+    for tok in raw_tokens:
+        if tok in _QUERY_STOPWORDS:
+            continue
+        if tok.isdigit() and int(tok) <= 10 and not any(
+            dev in cleaned for dev in ("iphone", "galaxy", "pixel", "revolution", "quest", "nike")
+        ):
+            continue
+        if len(tok) >= 2 or tok.isdigit():
+            tokens.append(tok)
+    return list(dict.fromkeys(tokens))
+
+
+def record_matches_search_query(title: str, instruction: str, url: str = "") -> bool:
+    """
+    Verify that an extracted product matches the requested query:
+    - Specific model queries (e.g. 'iPhone 16 Pro Max', 'Samsung S25 Ultra') enforce model identity.
+    - Broad brand/category queries (e.g. 'Samsung phone') validate brand/family & reject accessories.
+    """
+    if not instruction or not title:
+        return True
+    q_tokens = extract_query_identity_tokens(instruction)
+    if not q_tokens:
+        return True
+
+    title_low = title.lower()
+    url_low = (url or "").lower()
+    combined_low = f"{title_low} {url_low}"
+    title_tokens = set(re.findall(r"[a-z0-9]+", title_low))
+    combined_tokens = set(re.findall(r"[a-z0-9]+", combined_low))
+
+    # Reject accessories when user asked for a phone/device and not accessories
+    instr_low = instruction.lower()
+    if any(k in instr_low for k in ("phone", "smartphone", "mobile", "laptop")) and not any(
+        k in instr_low for k in ("cover", "case", "charger", "cable", "protector", "tempered")
+    ):
+        if _ACCESSORY_RE.search(title_low):
+            return False
+
+    q_nums = [t for t in q_tokens if any(ch.isdigit() for ch in t) and (not t.isdigit() or int(t) >= 10)]
+    q_quals = [t for t in q_tokens if t in _MODEL_QUALIFIERS]
+    is_specific_model_query = bool(q_nums or q_quals)
+
+    if is_specific_model_query:
+        for num in q_nums:
+            if num not in title_tokens:
+                return False
+        for qual in q_quals:
+            if qual not in title_tokens:
+                return False
+
+    q_alpha = [t for t in q_tokens if not any(ch.isdigit() for ch in t)]
+    if q_alpha:
+        matched_alpha = 0
+        for t in q_alpha:
+            aliases = _BRAND_FAMILY_ALIASES.get(t, (t,))
+            if any(a in combined_tokens or a in combined_low for a in aliases):
+                matched_alpha += 1
+        required_alpha = 1 if len(q_alpha) <= 2 else max(2, (len(q_alpha) + 1) // 2)
+        if matched_alpha < required_alpha:
+            return False
+
+    return True
+
+
+def is_promotional_or_banner_record(
+    title: Any,
+    url: Any = None,
+    description: Any = None,
+) -> bool:
+    """Detect sponsored ads, promotional banners, and non-product chrome containers."""
+    t = str(title or "").strip()
+    if not t or len(t) < 2 or t.lower() in _MISSING_TEXT_VALUES:
+        return True
+    if _PROMO_BANNER_RE.match(t) or _BADGE_TITLE_RE.match(t):
+        return True
+    if _PROMO_PHRASE_RE.search(t):
+        return True
+    u = str(url or "").lower()
+    if any(marker in u for marker in ("/sspa/click", "aax-eu.", "aax-us.", "doubleclick.net", "/aclk?")):
+        return True
+    d = str(description or "").strip()
+    if d and _PROMO_BANNER_RE.match(d):
+        return True
+    return False
+
+
 def deduplicate_records(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """Remove duplicate records while preserving original DOM order."""
     seen: set[str] = set()
@@ -689,6 +924,36 @@ async def resolve_adaptive_locator(
     # 3. Accessible / semantic role, label, placeholder, text fallbacks
     semantic_locators: List[Locator] = []
     if action_type == "type":
+        page_url_low = (getattr(page, "url", "") or "").lower()
+        is_amazon = "amazon." in page_url_low
+        if is_amazon or any(
+            marker in candidate.lower()
+            for marker in ("twotabsearchtextbox", "field-keywords", "nav-search-keywords")
+        ):
+            amazon_candidates = [
+                page.locator("input#twotabsearchtextbox"),
+                page.locator("input[name='field-keywords']"),
+                page.locator("input#nav-search-keywords"),
+                page.get_by_role("searchbox"),
+                page.get_by_placeholder("Search Amazon", exact=False),
+                page.get_by_label("Search Amazon", exact=False),
+                page.get_by_placeholder("Search", exact=False),
+                page.get_by_label("Search", exact=False),
+                page.locator(
+                    "form[role='search'] input[type='text'], "
+                    "form[role='search'] input[type='search'], "
+                    "input[type='search']"
+                ),
+            ]
+            for loc in amazon_candidates:
+                valid = await _pick_visible_enabled(loc, require_enabled=True)
+                if valid is not None:
+                    if recovery_trace is not None:
+                        recovery_trace.append(
+                            f"Amazon search-box fallback resolved '{candidate}'"
+                        )
+                    return valid
+
         semantic_locators.extend(
             [
                 page.get_by_label(candidate, exact=False),
@@ -855,29 +1120,60 @@ async def extract_cards_from_container_selector(
         """({ cardSelector, maxItems }) => {
         const cards = Array.from(document.querySelectorAll(cardSelector));
         const priceRegex = /(?:[₹$€£]\\s?\\d[\\d,]*(?:\\.\\d{1,2})?|\\d[\\d,]*(?:\\.\\d{1,2})?\\s?(?:USD|EUR|INR|GBP))/;
-        const titleSelectors = ['.titleline > a[href]', 'h1', 'h2', 'h3', 'h4', '[role="heading"]', '[data-title]', '.title', 'a[href]'];
-        const priceSelectors = ['[itemprop="price"]', '[data-price]', '[class*="price"]'];
+        const badgeTitleRe = /^(?:amazon\\s+renewed|renewed|refurbished|sponsored|featured|bestseller|best\\s+seller|amazon(?:'s)?\\s+choice|limited\\s+time\\s+deal|overall\\s+pick)$/i;
+        const titleSelectors = [
+            '[data-cy="title-recipe"] h2 span',
+            '[data-cy="title-recipe"] h2',
+            'a[href*="/dp/"] h2 span',
+            'a[href*="/dp/"] h2',
+            '.titleline > a[href]',
+            'h2 a[href]',
+            'h3 a[href]',
+            '[data-title]',
+            '.title',
+            'h1', 'h2', 'h3', 'h4',
+            '[role="heading"]',
+            'a[href]'
+        ];
+        const priceSelectors = [
+            '.a-price:not(.a-text-price) .a-offscreen',
+            '.a-price:not(.a-text-price) .a-price-whole',
+            '[itemprop="price"]',
+            '[data-price]',
+            '[class*="price"]:not(.a-text-price)'
+        ];
         const results = [];
 
         const cleanText = (el) => {
             if (!el) return '';
             return (el.innerText || el.textContent || '').replace(/\\s+/g, ' ').trim();
         };
+        const hiddenText = (el) => {
+            if (!el) return '';
+            return (el.textContent || el.innerText || '').replace(/\\s+/g, ' ').trim();
+        };
 
         for (const card of cards) {
-            if (card.closest('header, nav, aside, [role="navigation"], [role="banner"], [role="complementary"], .pagetop, .vector-menu, .mw-portlet, .sidebar')) {
+            if (card.closest('header, nav, aside, [role="navigation"], [role="banner"], [role="complementary"], .pagetop, .vector-menu, .mw-portlet, .sidebar, [data-component-type="s-ads-metrics"], .AdHolder, [class*="sponsored" i], [class*="promo" i], [class*="banner" i]')) {
+                continue;
+            }
+            if (card.matches && card.matches('[data-component-type="s-ads-metrics"], .AdHolder, [class*="sponsored" i], [class*="promo" i], [class*="banner" i]')) {
+                continue;
+            }
+            const cardBadgeText = cleanText(card.querySelector('[class*="sponsored" i], [aria-label*="Sponsored" i], .s-sponsored-label-text'));
+            if (/^sponsored$/i.test(cardBadgeText) || /^sponsored\b/i.test(cleanText(card).slice(0, 30))) {
                 continue;
             }
             if (card.tagName.toLowerCase() === 'tr' && card.querySelector('table')) {
                 continue;
             }
-            // 1. Title: evaluate semantic selectors in priority order, picking first non-empty match
+            // 1. Title: evaluate semantic selectors in priority order, skipping badge/brand-only headings
             let title = null;
             for (const sel of titleSelectors) {
                 const matches = Array.from(card.querySelectorAll(sel));
                 for (const m of matches) {
                     const txt = cleanText(m);
-                    if (txt.length >= 2) {
+                    if (txt.length >= 3 && !badgeTitleRe.test(txt)) {
                         title = txt;
                         break;
                     }
@@ -886,12 +1182,12 @@ async def extract_cards_from_container_selector(
             }
             if (!title) continue;
 
-            // 2. Price strictly inside this same card (never borrowed from another card)
+            // 2. Price strictly inside this same card (preferring .a-offscreen via textContent)
             let price = null;
             for (const pSel of priceSelectors) {
                 const pMatches = Array.from(card.querySelectorAll(pSel));
                 for (const pm of pMatches) {
-                    const raw = cleanText(pm);
+                    const raw = hiddenText(pm);
                     const m = raw.match(priceRegex);
                     if (m) {
                         price = m[0].trim();
@@ -934,6 +1230,9 @@ async def extract_cards_from_container_selector(
             };
 
             const preferredLinkSelectors = [
+                'a[href*="/dp/"]',
+                'a[href*="/gp/product/"]',
+                'a[href*="/p/"]',
                 '.titleline > a[href]',
                 'a[href]:has(h1, h2, h3, h4)',
                 'h1 a[href]',
@@ -1006,6 +1305,30 @@ async def extract_cards_from_container_selector(
             }
 
             const rec = { title, price, url, description };
+            const ratingSelectors = [
+                'i[data-cy="reviews-ratings-slot"] span.a-icon-alt',
+                'i.a-icon-star-small span.a-icon-alt',
+                'i.a-icon-star span.a-icon-alt',
+                '[data-cy="reviews-block"] span.a-icon-alt',
+                'span.a-icon-alt',
+                'a[aria-label*="out of 5" i]',
+                'span[aria-label*="out of 5" i]',
+                '[itemprop="ratingValue"]',
+            ];
+            for (const rSel of ratingSelectors) {
+                const ratingEl = card.querySelector(rSel);
+                if (!ratingEl) continue;
+                const rTxt = hiddenText(ratingEl) || (ratingEl.getAttribute && ratingEl.getAttribute('aria-label')) || '';
+                if (rTxt && !/^https?:\\/\\//i.test(rTxt) && /\\b[0-5](?:\\.\\d{1,2})?\\b/.test(rTxt)) {
+                    rec.rating = rTxt;
+                    break;
+                }
+            }
+            const reviewEl = card.querySelector('a[href*="#customerReviews"] span, span[aria-label*="ratings" i], span[aria-label*="reviews" i], [itemprop="reviewCount"], span.a-size-base.s-underline-text');
+            if (reviewEl) {
+                const rvTxt = hiddenText(reviewEl) || (reviewEl.getAttribute && reviewEl.getAttribute('aria-label')) || '';
+                if (rvTxt && !/^https?:\\/\\//i.test(rvTxt)) rec.review_count = rvTxt;
+            }
             if (channelName) rec.channel_name = channelName;
             if (points) rec.points = points;
             if (author) rec.author = author;
@@ -1397,6 +1720,7 @@ def _normalize_records(
     record_type: ExtractionRecordType,
     page_url: str,
     page_title: Optional[str] = None,
+    instruction: str = "",
 ) -> Tuple[List[Dict[str, Any]], List[str]]:
     """Normalize raw extracted items into typed structured records + warnings."""
     warnings: List[str] = []
@@ -1408,16 +1732,35 @@ def _normalize_records(
                 structured.append(item)
                 continue
             if record_type == "product":
-                raw_price = item.get("price")
+                raw_title = item.get("title") or item.get("product_name") or item.get("name")
+                raw_url = item.get("url") or item.get("product_url") or item.get("link")
+                raw_desc = item.get("description")
+                if is_promotional_or_banner_record(raw_title, raw_url, raw_desc):
+                    warnings.append(f"Filtered promotional/banner item '{str(raw_title or '')[:35]}'.")
+                    continue
+                if instruction and not record_matches_search_query(str(raw_title or ""), instruction, str(raw_url or "")):
+                    warnings.append(f"Filtered unrelated product '{str(raw_title or '')[:45]}'.")
+                    continue
+
+                raw_price = item.get("price") or item.get("current_price") or item.get("selling_price")
+                if raw_price is not None and _URL_VALUE_RE.match(str(raw_price).strip()):
+                    raw_price = None
                 norm_price, currency = parse_price_and_currency(
                     str(raw_price) if raw_price is not None else None
                 )
-                rec = {
-                    "title": item.get("title"),
-                    "price": norm_price if norm_price is not None else raw_price,
+                norm_rating = normalize_rating_value(item.get("rating") or item.get("stars"))
+                norm_reviews = normalize_review_count_value(
+                    item.get("review_count") or item.get("reviews")
+                )
+                clean_url = normalize_url_value(raw_url)
+                rec: Dict[str, Any] = {
+                    "title": str(raw_title).strip(),
+                    "price": norm_price,
                     "currency": currency,
-                    "url": item.get("url"),
-                    "description": item.get("description"),
+                    "rating": norm_rating if norm_rating is not None else "N/A",
+                    "review_count": norm_reviews if norm_reviews is not None else "N/A",
+                    "url": clean_url,
+                    "description": raw_desc if raw_desc and not _URL_VALUE_RE.match(str(raw_desc).strip()) else None,
                 }
                 if rec["price"] is None:
                     warnings.append(f"Record {idx} ('{str(rec['title'])[:35]}') is missing price.")
@@ -1515,7 +1858,7 @@ async def extract_structured_universal(
     except PlaywrightError:
         pass
 
-    raw_items = await extract_universal(page, cleaned, max_items=limit * 2)
+    raw_items = await extract_universal(page, cleaned, max_items=limit * 3)
     has_bing_redirects = any(
         isinstance(x, dict) and "bing.com/ck/" in str(x.get("url") or "")
         for x in raw_items
@@ -1795,7 +2138,7 @@ async def extract_structured_universal(
         except PlaywrightError:
             page_title = None
     records, warnings = _normalize_records(
-        raw_items, inferred_type, page_url=page.url, page_title=page_title
+        raw_items, inferred_type, page_url=page.url, page_title=page_title, instruction=instruction
     )
     records = records[:limit]
 
